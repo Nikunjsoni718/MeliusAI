@@ -1,10 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
 
 import { clearPersistedAuthState } from '@/lib/auth-session-routing';
+import { GITHUB_OAUTH_SCOPES, getGitHubOAuthCallbackUrl } from '@/lib/github-oauth';
 import {
   CURRENT_STATUS_OPTIONS,
   type PersistedSettings,
@@ -514,6 +515,9 @@ function VaultDefaultsSettings({ save, settings }: { save: SettingsSave; setting
 
 function IntegrationsSettings() {
   const { setProfile, supabase, user } = useSettingsViewer();
+  const pathname = usePathname();
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const userId = user?.id;
@@ -535,15 +539,43 @@ function IntegrationsSettings() {
 
   const hasGitHubIdentity = user?.identities?.some((identity) => identity.provider === 'github') ?? false;
 
+  useEffect(() => {
+    const callbackError = searchParams.get('error');
+    if (!callbackError) {
+      return;
+    }
+
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete('error');
+    params.delete('error_code');
+    params.delete('error_description');
+    const nextSearch = params.toString();
+    const errorMessage =
+      searchParams.get('error_description') ??
+      (callbackError === 'missing_oauth_code'
+        ? 'GitHub did not return an authorization code. Please try again.'
+        : `GitHub connection could not be completed: ${callbackError}`);
+    const errorTimer = window.setTimeout(() => {
+      setError(errorMessage);
+      router.replace(nextSearch ? `${pathname}?${nextSearch}` : pathname, { scroll: false });
+    }, 0);
+
+    return () => window.clearTimeout(errorTimer);
+  }, [pathname, router, searchParams]);
+
   const connect = async () => {
     if (!supabase) { setError('GitHub setup is unavailable because authentication is not configured.'); return; }
     setPending(true); setError(null);
     try {
       if (hasGitHubIdentity) {
-        const redirectTo = `${window.location.origin}/auth/callback?next=${encodeURIComponent('/settings/integrations')}`;
         const { data, error: oauthError } = await supabase.auth.signInWithOAuth({
           provider: 'github',
-          options: { scopes: 'repo read:user user:email', redirectTo, skipBrowserRedirect: true, queryParams: { prompt: 'consent' } },
+          options: {
+            scopes: GITHUB_OAUTH_SCOPES,
+            redirectTo: getGitHubOAuthCallbackUrl('/settings/integrations'),
+            skipBrowserRedirect: true,
+            queryParams: { prompt: 'consent' },
+          },
         });
         if (oauthError || !data.url) throw oauthError ?? new Error('GitHub OAuth did not return an authorization URL.');
         window.location.assign(data.url);
@@ -551,7 +583,12 @@ function IntegrationsSettings() {
       }
       const { data, error: linkError } = await supabase.auth.linkIdentity({
         provider: 'github',
-        options: { scopes: 'repo', redirectTo: `${window.location.origin}/profile/setup-app`, skipBrowserRedirect: true },
+        options: {
+          scopes: GITHUB_OAUTH_SCOPES,
+          redirectTo: getGitHubOAuthCallbackUrl('/settings/integrations'),
+          skipBrowserRedirect: true,
+          queryParams: { prompt: 'consent' },
+        },
       });
       if (linkError || !data.url) throw linkError ?? new Error('GitHub OAuth did not return an authorization URL.');
       window.location.assign(data.url);

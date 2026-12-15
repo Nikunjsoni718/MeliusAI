@@ -5,6 +5,7 @@ import { GitBranch, LoaderCircle } from 'lucide-react';
 import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { GITHUB_OAUTH_SCOPES, getGitHubOAuthCallbackUrl } from '@/lib/github-oauth';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 
 export default function GitHubSignInButton() {
@@ -17,12 +18,11 @@ export default function GitHubSignInButton() {
 
     try {
       const supabase: SupabaseClient = createSupabaseBrowserClient();
-      const redirectUrl = new URL('/auth/callback', window.location.origin);
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'github',
         options: {
-          redirectTo: redirectUrl.toString(),
-          scopes: 'repo',
+          redirectTo: getGitHubOAuthCallbackUrl(),
+          scopes: GITHUB_OAUTH_SCOPES,
         },
       });
 

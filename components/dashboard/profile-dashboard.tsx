@@ -36,6 +36,7 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { clearPersistedAuthState } from '@/lib/auth-session-routing';
 import { isGitHubReconnectErrorCode } from '@/lib/github-error-codes';
+import { GITHUB_OAUTH_SCOPES, getGitHubOAuthCallbackUrl } from '@/lib/github-oauth';
 import {
   fetchSpectateProfileResponse,
   getSpectateProfileErrorMessage,
@@ -3144,8 +3145,9 @@ export function ProfileDashboard({
       return;
     }
 
-    // Use the stable OAuth sign-in handshake for both first-time connections
-    // and credential refreshes so Supabase owns the PKCE redirect lifecycle.
+    // First-time connections must link GitHub to the active account; existing
+    // GitHub identities use a new authorization to refresh credentials. Both
+    // paths return through the server callback for PKCE exchange and storage.
     isGitHubOAuthStartingRef.current = true;
 
     try {
@@ -3154,15 +3156,14 @@ export function ProfileDashboard({
       const setupDestination = isOnboardingReconnect
         ? '/profile/setup-app?tour=github-reconnect'
         : '/profile/setup-app';
-      const redirectTo = `${window.location.origin}/auth/callback?next=${encodeURIComponent(setupDestination)}`;
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: 'github',
-        options: {
-          scopes: 'repo read:user user:email',
-          redirectTo,
-          queryParams: { prompt: 'consent' },
-        },
-      });
+      const options = {
+        scopes: GITHUB_OAUTH_SCOPES,
+        redirectTo: getGitHubOAuthCallbackUrl(setupDestination),
+        queryParams: { prompt: 'consent' },
+      };
+      const { error } = hasGitHubOAuthIdentity(activeAuthUser ?? user)
+        ? await supabase.auth.signInWithOAuth({ provider: 'github', options })
+        : await supabase.auth.linkIdentity({ provider: 'github', options });
 
       if (error) {
         throw error;
@@ -3179,7 +3180,7 @@ export function ProfileDashboard({
           : 'GitHub connection could not start. Please try again.'
       );
     }
-  }, [activeAuthUser?.id, clearGitHubImportState, showBioToast, supabase, user?.id]);
+  }, [activeAuthUser, clearGitHubImportState, showBioToast, supabase, user]);
 
   const handleUnlinkGitHub = useCallback(async () => {
     if (!supabase || !user?.id || isUnlinkingGitHub) {
@@ -4685,6 +4686,36 @@ export function ProfileDashboard({
       window.clearTimeout(toastTimer);
     };
   }, []);
+
+  useEffect(() => {
+    const callbackError = searchParams.get('error');
+    if (!callbackError) {
+      return;
+    }
+
+    const callbackMessage =
+      searchParams.get('error_description') ??
+      (callbackError === 'missing_oauth_code'
+        ? 'Sign-in could not be completed because the provider did not return an authorization code.'
+        : `Sign-in could not be completed: ${callbackError}`);
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete('error');
+    params.delete('error_code');
+    params.delete('error_description');
+    const nextSearch = params.toString();
+    const toastTimer = window.setTimeout(() => {
+      setBioToastMessage(callbackMessage);
+      bioToastTimerRef.current = window.setTimeout(() => {
+        setBioToastMessage(null);
+      }, 3200);
+    }, 0);
+
+    router.replace(nextSearch ? `${pathname}?${nextSearch}` : pathname, { scroll: false });
+
+    return () => {
+      window.clearTimeout(toastTimer);
+    };
+  }, [pathname, router, searchParams]);
 
   function showBioSavedState() {
     setBioSaveState('saved');

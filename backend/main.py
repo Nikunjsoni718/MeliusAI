@@ -6684,6 +6684,20 @@ PENALTY_RANGES = {
 }
 AUDIT_VISIBLE_ITEMS_LIMIT = 5
 
+def _stable_finding_key(finding: dict) -> str:
+    """Generate a deterministic seed based on stable file location and rules."""
+    file_path = finding.get("file_path") or finding.get("file") or ""
+    line = finding.get("line") or finding.get("line_number") or finding.get("lineStart") or ""
+    rule = finding.get("rule_category") or finding.get("category") or finding.get("rule") or ""
+    
+    if file_path and rule:
+        return f"{file_path}:{line}:{rule}".lower()
+        
+    stable_id = finding.get("findingId")
+    if stable_id:
+        return str(stable_id)
+        
+    return str(finding.get("title") or finding.get("root_cause") or finding.get("text") or "")
 
 def calculate_verified_score(findings):
     """Score complete verified evidence with stable, finding-specific penalties."""
@@ -6702,15 +6716,8 @@ def calculate_verified_score(findings):
         if tier not in PENALTY_RANGES:
             tier = "medium"
 
-        # A local seeded generator keeps the organic range stable for identical
-        # evidence without changing global random state used by other requests.
-        seed_value = str(
-            finding.get("title")
-            or finding.get("root_cause")
-            or finding.get("text")
-            or finding.get("findingId")
-            or ""
-        )
+        # A local seeded generator using stable file/line metrics
+        seed_value = _stable_finding_key(finding)
         score -= random.Random(seed_value).randint(*PENALTY_RANGES[tier])
 
         if tier == "critical":
@@ -6723,8 +6730,7 @@ def calculate_verified_score(findings):
     )
     return max(20 if catastrophic else 30, score)
 
-
-def calculate_audit_score(finding_impacts: Dict[str, List[Dict[str, Any]]]) -> int:
+def calculate_audit_score(finding_impacts: dict) -> int:
     """Calculate every new audit score from its complete four-tier finding list."""
     findings = (
         finding_impacts.get("all_cons", finding_impacts.get("cons", []))
@@ -6732,7 +6738,6 @@ def calculate_audit_score(finding_impacts: Dict[str, List[Dict[str, Any]]]) -> i
         else []
     )
     return calculate_verified_score([finding for finding in findings if isinstance(finding, dict)])
-
 
 def build_audit_report_views(
     pros: Any,

@@ -1,7 +1,7 @@
 'use client';
 
 import Image from 'next/image';
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -74,6 +74,7 @@ const auditTextFileExtensions = new Set([
   'yml',
 ]);
 const AUDIT_REPORT_VISIBLE_ITEMS_LIMIT = 5;
+type AuditReportMode = 'proof' | 'upskilling';
 const previewProjectSelect =
   'id, name, title, file_url, file_type, description, evaluation_score, logic_score, score, delta_summary, ai_summary, audit_summary, pros, cons, recommendations, audit_findings, updated_at, github_synced_at';
 
@@ -306,6 +307,66 @@ function getProjectAssetText(project: PreviewProject | null | undefined, preview
   );
 }
 
+function AuditReportIdentity({
+  title,
+  subtitle,
+  actions,
+}: {
+  title: string;
+  subtitle: string;
+  actions?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div className="min-w-0">
+        <h2 className="truncate text-xl font-bold tracking-tight text-slate-50">{title}</h2>
+        <p className="mt-1 truncate text-xs text-slate-500">{subtitle}</p>
+      </div>
+      {actions ? <div className="flex w-fit flex-wrap items-center gap-2">{actions}</div> : null}
+    </div>
+  );
+}
+
+function AuditSummary({ summary }: { summary: string }) {
+  if (!summary) {
+    return null;
+  }
+
+  return (
+    <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
+      <p className="text-[10px] font-bold uppercase tracking-[0.22em] text-cyan-400">Audit Summary</p>
+      <div className="prose prose-invert prose-sm mt-3 max-w-none text-gray-300 leading-relaxed prose-headings:mb-2 prose-headings:mt-4 prose-headings:text-slate-100 prose-h2:text-base prose-h2:font-semibold prose-p:my-2 prose-strong:text-slate-100 prose-ul:my-2 prose-li:my-1 prose-li:marker:text-cyan-300">
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{summary}</ReactMarkdown>
+      </div>
+    </div>
+  );
+}
+
+function AuditScoreGauge({ score }: { score: number }) {
+  return (
+    <div className="flex flex-col items-center justify-center rounded-xl border border-slate-800 bg-slate-900/40 p-5">
+      <div className="relative flex h-32 w-32 items-center justify-center">
+        <div
+          data-audit-score-arc="css"
+          data-score={score}
+          className="absolute inset-0 rounded-full border border-slate-800"
+          style={{
+            animation: 'none',
+            background: `conic-gradient(from 90deg, rgba(34,211,238,0.9) ${score * 3.6}deg, rgba(15,23,42,0.95) 0deg)`,
+            opacity: 1,
+            transition: 'none',
+            visibility: 'visible',
+          }}
+        />
+        <div className="relative flex h-24 w-24 flex-col items-center justify-center rounded-full border border-slate-800 bg-slate-950">
+          <span className="text-3xl font-bold text-white">{score}</span>
+          <span className="text-[10px] uppercase tracking-[0.18em] text-slate-500">/100</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function MetricList({ title, items }: { title: string; items: AuditFinding[] }) {
   const toneClasses = {
     card: 'border-emerald-500/10 bg-emerald-500/[0.02]',
@@ -337,75 +398,94 @@ function MetricList({ title, items }: { title: string; items: AuditFinding[] }) 
   );
 }
 
-function EngineeringFindings({
+function ProofOfWorkHighlights({ score, strengths }: { score: number; strengths: AuditFinding[] }) {
+  return (
+    <div className="grid gap-4 lg:grid-cols-[190px_minmax(0,1fr)]">
+      <AuditScoreGauge score={score} />
+      <MetricList title="Verified Strengths" items={strengths} />
+    </div>
+  );
+}
+
+function UpskillingWorkspace({
   weaknesses,
   directives,
   canViewRecommendations = false,
-  expandAllForExport = false,
+  showAllWeaknesses,
+  onShowAllWeaknessesChange,
 }: {
   weaknesses: AuditFinding[];
   directives: AuditFinding[];
   canViewRecommendations?: boolean;
-  expandAllForExport?: boolean;
+  showAllWeaknesses: boolean;
+  onShowAllWeaknessesChange: (value: boolean) => void;
 }) {
-  const [openFindingKey, setOpenFindingKey] = useState<string | null>(null);
-  const [showAllWeaknesses, setShowAllWeaknesses] = useState(false);
   const remainingCount = weaknesses.length - AUDIT_REPORT_VISIBLE_ITEMS_LIMIT;
   const visibleWeaknesses = showAllWeaknesses
     ? weaknesses
     : weaknesses.slice(0, AUDIT_REPORT_VISIBLE_ITEMS_LIMIT);
 
   return (
-    <section className="rounded-xl border border-rose-500/10 bg-rose-500/[0.02] p-4">
-      <h4 className="text-[10px] font-bold uppercase tracking-[0.2em] text-rose-200">Areas for Improvement</h4>
+    <section id="upskilling-panel" role="tabpanel" aria-labelledby="upskilling-tab" className="rounded-xl border border-rose-500/10 bg-rose-500/[0.02] p-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h3 className="text-[10px] font-bold uppercase tracking-[0.2em] text-rose-200">Areas of Improvement</h3>
+          <p className="mt-1 text-xs leading-5 text-slate-400">Apply the concrete fixes below, then run a fresh audit to verify the result.</p>
+        </div>
+        {canViewRecommendations ? (
+          <span className="rounded-full border border-cyan-500/20 bg-cyan-500/[0.07] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-cyan-200">
+            Owner workspace
+          </span>
+        ) : (
+          <span className="rounded-full border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+            Remediation owner-only
+          </span>
+        )}
+      </div>
       <div className="mt-3 space-y-3">
         {weaknesses.length > 0 ? visibleWeaknesses.map((item, index) => {
           const findingKey = `${item.findingId ?? item.text}-${index}`;
           const directive = resolveAuditDirective(item, index, directives);
-          const directiveRegionId = `audit-directive-${findingKey}`;
-          const isExpanded = expandAllForExport || openFindingKey === findingKey;
 
           return (
             <article key={findingKey} className="rounded-lg border border-rose-500/10 bg-rose-500/[0.025] p-4">
               <p className="text-sm leading-relaxed text-white">{item.text}</p>
-              {canViewRecommendations && directive ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setOpenFindingKey((currentKey) => currentKey === findingKey ? null : findingKey)}
-                    aria-expanded={isExpanded}
-                    aria-controls={directiveRegionId}
-                    data-image-export-ignore="true"
-                    className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-400 transition hover:bg-cyan-500/15 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
-                  >
-                    <span>{isExpanded ? 'Hide recommendation' : 'View recommendation'}</span>
-                    <ChevronDown
-                      aria-hidden="true"
-                      className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
-                    />
-                  </button>
-                  {isExpanded ? (
-                    <div
-                      id={directiveRegionId}
-                      role="region"
-                      data-html2canvas-ignore="true"
-                      data-image-export-ignore="true"
-                      className="mt-3 rounded-r-md rounded-bl-md border-l-4 border-cyan-500 bg-cyan-900/10 p-4"
-                    >
-                      <p className="text-sm leading-relaxed text-gray-300">{directive.text}</p>
+              {item.scope || item.location ? (
+                <dl className="mt-3 grid gap-1 text-xs leading-5 text-slate-400 sm:grid-cols-2">
+                  {item.scope ? (
+                    <div className="min-w-0">
+                      <dt className="inline font-semibold text-slate-300">Scope: </dt>
+                      <dd className="inline break-words">{item.scope}</dd>
                     </div>
                   ) : null}
-                </>
+                  {item.location ? (
+                    <div className="min-w-0">
+                      <dt className="inline font-semibold text-slate-300">File: </dt>
+                      <dd className="inline break-words font-mono text-[11px] text-cyan-100/80">{item.location}</dd>
+                    </div>
+                  ) : null}
+                </dl>
               ) : null}
+              {canViewRecommendations && directive ? (
+                <div className="mt-3 rounded-r-md rounded-bl-md border-l-4 border-cyan-500 bg-cyan-900/10 p-4">
+                  <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-300">Actionable Steps</p>
+                  <p className="mt-2 text-sm leading-relaxed text-gray-300">{directive.text}</p>
+                </div>
+              ) : canViewRecommendations ? (
+                <p className="mt-3 text-xs italic leading-5 text-slate-500">No specific action step was generated for this finding.</p>
+              ) : (
+                <p className="mt-3 rounded-md border border-slate-800 bg-slate-950/50 px-3 py-2 text-xs leading-5 text-slate-500">
+                  Actionable Steps are available only to the project owner.
+                </p>
+              )}
             </article>
           );
         }) : <p className="text-xs italic text-slate-500">No verified findings were generated.</p>}
         {weaknesses.length > AUDIT_REPORT_VISIBLE_ITEMS_LIMIT ? (
           <button
             type="button"
-            onClick={() => setShowAllWeaknesses((currentValue) => !currentValue)}
+            onClick={() => onShowAllWeaknessesChange(!showAllWeaknesses)}
             aria-expanded={showAllWeaknesses}
-            data-image-export-ignore="true"
             className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/40 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-cyan-500/50 hover:bg-cyan-500/10 hover:text-cyan-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
           >
             <span>{showAllWeaknesses ? 'Show less' : `Show ${remainingCount} more findings`}</span>
@@ -438,7 +518,8 @@ export function AssetPreviewModal({
   const [isExpandedViewer, setIsExpandedViewer] = useState(false);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [isDownloadingReport, setIsDownloadingReport] = useState(false);
-  const [isCapturingFullReport, setIsCapturingFullReport] = useState(false);
+  const [auditMode, setAuditMode] = useState<AuditReportMode>('proof');
+  const [showAllWeaknesses, setShowAllWeaknesses] = useState(false);
   const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
   const [verificationError, setVerificationError] = useState<string | null>(null);
   const [isProjectLinkCopied, setIsProjectLinkCopied] = useState(false);
@@ -471,6 +552,8 @@ export function AssetPreviewModal({
     asset?.name ??
     asset?.title ??
     getFallbackFileName(activePreviewUrl);
+  const auditTitle = liveProject?.name ?? liveProject?.title ?? previewName;
+  const auditSubtitle = isFolder ? 'Workspace Audit' : liveProject?.file_name ?? previewName;
   const previewCacheKey = `${liveProject?.updated_at ?? liveProject?.github_synced_at ?? 'current'}-${previewCacheNonce}`;
   const codeFetchUrl = useMemo(
     () => (activePreviewUrl ? appendCacheBuster(activePreviewUrl, previewCacheKey) : null),
@@ -492,10 +575,6 @@ export function AssetPreviewModal({
   const pros = normalizedAudit.findings.strengths.slice(0, AUDIT_REPORT_VISIBLE_ITEMS_LIMIT);
   const weaknesses = normalizedAudit.findings.weaknesses;
   const recommendations = normalizedAudit.findings.recommendations;
-  const findingsReportKey = [
-    ...weaknesses.map((finding, index) => `finding:${finding.findingId ?? index}:${finding.text}`),
-    ...recommendations.map((directive, index) => `directive:${directive.findingId ?? index}:${directive.text}`),
-  ].join('\u0001');
   const hasWorkspaceAuditReport =
     isFolder &&
     liveProject?.has_been_audited === true &&
@@ -551,6 +630,8 @@ export function AssetPreviewModal({
     setIsExpandedViewer(false);
     setIsShareModalOpen(false);
     setIsDownloadingReport(false);
+    setAuditMode('proof');
+    setShowAllWeaknesses(false);
     setDownloadFeedback(null);
     setIsProjectLinkCopied(false);
   }, [asset?.id]);
@@ -718,7 +799,6 @@ export function AssetPreviewModal({
     }
 
     setIsDownloadingReport(true);
-    setIsCapturingFullReport(true);
     setDownloadFeedback(null);
 
     try {
@@ -733,7 +813,6 @@ export function AssetPreviewModal({
       console.error('Full audit report download failed:', error);
       setDownloadFeedback('The full report could not be downloaded. Please try again.');
     } finally {
-      setIsCapturingFullReport(false);
       setIsDownloadingReport(false);
     }
   }
@@ -847,6 +926,33 @@ export function AssetPreviewModal({
     }
   }
 
+  function renderReAuditButton({ className = '', fullWidth = false }: { className?: string; fullWidth?: boolean } = {}) {
+    if (!canVerify || (isFolder && (!onReAudit || isWorkspaceAuditEmptyState))) {
+      return null;
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (isFolder) {
+            onReAudit?.();
+            return;
+          }
+          if (liveProject?.id) {
+            void handleRunAIVerification(liveProject.id, event);
+          }
+        }}
+        disabled={!liveProject?.id || verificationInProgress}
+        className={`rounded-full border border-cyan-500/30 bg-cyan-500/10 px-4 py-2 text-xs font-semibold text-cyan-200 transition hover:border-cyan-400/50 hover:bg-cyan-500/15 disabled:cursor-not-allowed disabled:border-slate-800 disabled:bg-slate-900/40 disabled:text-slate-600 ${fullWidth ? 'w-full' : ''} ${className}`}
+      >
+        {verificationInProgress ? 'Re-auditing with MeliusAI...' : 'Re-Audit with MeliusAI'}
+      </button>
+    );
+  }
+
   const modal = (
     <div className="fixed inset-0 z-[9999] h-full w-full bg-black/90 backdrop-blur-md flex items-center justify-center p-4 animate-fadeIn max-md:z-[13000]">
       <div
@@ -854,7 +960,7 @@ export function AssetPreviewModal({
           isExpandedViewer ? 'max-h-[85vh]' : 'max-h-[90vh] overflow-y-auto'
         }`}
       >
-        <div className="sticky top-0 z-30 flex justify-end gap-2 border-b border-slate-900/70 bg-slate-950/90 p-3 backdrop-blur">
+        <div className="sticky top-0 z-30 flex flex-wrap items-center justify-end gap-2 border-b border-slate-900/70 bg-slate-950/90 p-3 backdrop-blur">
           {!isFolder && !isCodeOnlyWorkspaceFile ? (
             <button
               type="button"
@@ -864,6 +970,44 @@ export function AssetPreviewModal({
             >
               {isExpandedViewer ? 'Exit Focus Mode' : 'Full Focus Mode'}
             </button>
+          ) : null}
+          {!isCodeOnlyWorkspaceFile ? (
+            <div
+              role="tablist"
+              aria-label="Audit report view"
+              className="inline-flex rounded-full border border-slate-700/80 bg-slate-900/90 p-1 shadow-inner shadow-black/30"
+            >
+              <button
+                id="proof-of-work-tab"
+                type="button"
+                role="tab"
+                aria-selected={auditMode === 'proof'}
+                aria-controls="proof-of-work-panel"
+                onClick={() => setAuditMode('proof')}
+                className={`rounded-full px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.12em] transition max-md:px-2.5 ${
+                  auditMode === 'proof'
+                    ? 'bg-cyan-500 text-slate-950 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
+                    : 'text-slate-400 hover:text-cyan-100'
+                }`}
+              >
+                Proof of Work
+              </button>
+              <button
+                id="upskilling-tab"
+                type="button"
+                role="tab"
+                aria-selected={auditMode === 'upskilling'}
+                aria-controls="upskilling-panel"
+                onClick={() => setAuditMode('upskilling')}
+                className={`rounded-full px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.12em] transition max-md:px-2.5 ${
+                  auditMode === 'upskilling'
+                    ? 'bg-cyan-500 text-slate-950 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
+                    : 'text-slate-400 hover:text-cyan-100'
+                }`}
+              >
+                Upskilling
+              </button>
+            </div>
           ) : null}
           <button
             type="button"
@@ -935,181 +1079,119 @@ export function AssetPreviewModal({
         </div>
         ) : null}
 
-        {!isExpandedViewer && !isCodeOnlyWorkspaceFile && (
-        <div
-          id={AUDIT_CAPTURE_TARGET_ID}
-          ref={auditCaptureRef}
-          className="flex h-auto max-h-none flex-col gap-4 overflow-visible border-t border-slate-800 bg-black p-6 animate-fadeIn"
-        >
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div className="min-w-0">
-              <h2 className="truncate text-xl font-bold tracking-tight text-slate-50">
-                {liveProject?.name ?? liveProject?.title ?? previewName}
-              </h2>
-              <p className="mt-1 truncate text-xs text-slate-500">
-                {isFolder ? 'Workspace Audit' : liveProject?.file_name ?? previewName}
-              </p>
-            </div>
-            <div className="flex w-fit flex-wrap items-center gap-2">
-              {!isFolder && liveProject?.id && publicProfileUsername ? (
-                <button
-                  type="button"
-                  onClick={() => void handleCopyProjectLink()}
-                  className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-200 transition hover:border-cyan-400/50 hover:text-cyan-100"
-                >
-                  {isProjectLinkCopied ? 'Copied!' : 'Copy Link'}
-                </button>
-              ) : null}
-              {!isFolder ? (
-                <span className="rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-cyan-400">
-                  {fileTypeBadge}
-                </span>
-              ) : null}
-            </div>
-          </div>
-
-          {executiveSummaryMarkdown ? (
-            <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
-              <p className="text-[10px] font-bold uppercase tracking-[0.22em] text-cyan-400">Audit Summary</p>
-              <div className="prose prose-invert prose-sm mt-3 max-w-none text-gray-300 leading-relaxed prose-headings:mb-2 prose-headings:mt-4 prose-headings:text-slate-100 prose-h2:text-base prose-h2:font-semibold prose-p:my-2 prose-strong:text-slate-100 prose-ul:my-2 prose-li:my-1 prose-li:marker:text-cyan-300">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{executiveSummaryMarkdown}</ReactMarkdown>
-              </div>
-            </div>
-          ) : null}
-
-          <div className="flex flex-wrap justify-end gap-2" data-image-export-ignore="true">
-            <button
-              type="button"
-              onClick={() => void handleDownloadFullReport()}
-              disabled={isDownloadingReport}
-              className="inline-flex items-center rounded-full border border-cyan-400/50 bg-cyan-500/20 px-4 py-2 text-xs font-bold text-cyan-50 shadow-[0_0_18px_rgba(34,211,238,0.12)] transition hover:border-cyan-300 hover:bg-cyan-500/30 disabled:cursor-wait disabled:opacity-60"
-            >
-                  {isDownloadingReport ? 'Preparing Full Report...' : 'Download Summary'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setIsShareModalOpen(true);
-              }}
-              disabled={!publicProjectShareUrl}
-              className="inline-flex items-center rounded-full border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:border-sky-400/50 hover:bg-sky-500/10 hover:text-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
-              aria-label={`Share your ${score} out of 100 MeliusAI engineering audit`}
-            >
-              Share Audit
-            </button>
-
-            {canVerify && (!isFolder || (onReAudit && !isWorkspaceAuditEmptyState)) ? (
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (isFolder) {
-                    onReAudit?.();
-                    return;
-                  }
-                  if (liveProject?.id) {
-                    void handleRunAIVerification(liveProject.id, event);
-                  }
-                }}
-                disabled={!liveProject?.id || verificationInProgress}
-                className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-4 py-2 text-xs font-semibold text-cyan-200 transition hover:border-cyan-400/50 hover:bg-cyan-500/15 disabled:cursor-not-allowed disabled:border-slate-800 disabled:bg-slate-900/40 disabled:text-slate-600"
-              >
-                {verificationInProgress ? 'Re-auditing with MeliusAI...' : 'Re-Audit with MeliusAI'}
-              </button>
-            ) : null}
-          </div>
-
-          {downloadFeedback ? (
-            <p
-              className="m-0 text-right text-xs text-slate-400"
-              role="status"
-              aria-live="polite"
-              data-image-export-ignore="true"
-            >
-              {downloadFeedback}
-            </p>
-          ) : null}
-
-          {isWorkspaceAuditEmptyState ? (
-            <div className="flex flex-col items-center gap-4">
-              <div className="flex w-full max-w-[240px] flex-col items-center justify-center rounded-xl border border-slate-800 bg-slate-900/40 p-5">
-                <div className="relative flex h-32 w-32 items-center justify-center">
-                  <div
-                    data-audit-score-arc="css"
-                    data-score={score}
-                    className="absolute inset-0 rounded-full border border-slate-800"
-                    style={{
-                      animation: 'none',
-                      background: `conic-gradient(from 90deg, rgba(34,211,238,0.9) ${score * 3.6}deg, rgba(15,23,42,0.95) 0deg)`,
-                      opacity: 1,
-                      transition: 'none',
-                      visibility: 'visible',
-                    }}
-                  />
-                  <div className="relative flex h-24 w-24 flex-col items-center justify-center rounded-full border border-slate-800 bg-slate-950">
-                    <span className="text-3xl font-bold text-white">{score}</span>
-                    <span className="text-[10px] uppercase tracking-[0.18em] text-slate-500">/100</span>
-                  </div>
-                </div>
-              </div>
-
-              <section className="w-full rounded-xl border border-cyan-400/20 bg-cyan-500/[0.04] px-6 py-8 text-center shadow-[0_0_28px_rgba(34,211,238,0.06)]">
-                <p className="mx-auto max-w-2xl text-sm leading-6 text-slate-300">
-                  This preliminary assessment is based on the workspace file average. Run a full workspace audit for evidence-based findings and engineering directives.
-                </p>
-                {canVerify && onReAudit ? (
-                  <button
-                    type="button"
-                    onClick={onReAudit}
-                    disabled={verificationInProgress}
-                    aria-busy={verificationInProgress}
-                    className="mt-5 rounded-full bg-cyan-500 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.22)] transition hover:bg-cyan-400 disabled:cursor-wait disabled:opacity-60"
-                  >
-                    {verificationInProgress ? 'Generating Workspace Audit...' : 'Generate Workspace Audit'}
-                  </button>
-                ) : null}
-              </section>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="grid gap-4 lg:grid-cols-[190px_minmax(0,1fr)]">
-                <div className="flex flex-col items-center justify-center rounded-xl border border-slate-800 bg-slate-900/40 p-5">
-                  <div className="relative flex h-32 w-32 items-center justify-center">
-                    <div
-                      data-audit-score-arc="css"
-                      data-score={score}
-                      className="absolute inset-0 rounded-full border border-slate-800"
-                      style={{
-                        animation: 'none',
-                        background: `conic-gradient(from 90deg, rgba(34,211,238,0.9) ${score * 3.6}deg, rgba(15,23,42,0.95) 0deg)`,
-                        opacity: 1,
-                        transition: 'none',
-                        visibility: 'visible',
-                      }}
-                    />
-                    <div className="relative flex h-24 w-24 flex-col items-center justify-center rounded-full border border-slate-800 bg-slate-950">
-                      <span className="text-3xl font-bold text-white">{score}</span>
-                      <span className="text-[10px] uppercase tracking-[0.18em] text-slate-500">/100</span>
-                    </div>
-                  </div>
-                </div>
-
-                <MetricList title="Verified Strengths" items={pros} />
-              </div>
-
-              <EngineeringFindings
-                key={findingsReportKey}
-                weaknesses={weaknesses}
-                directives={recommendations}
-                canViewRecommendations={canViewRecommendations && !isDownloadingReport}
-                expandAllForExport={isCapturingFullReport}
+        {!isExpandedViewer && !isCodeOnlyWorkspaceFile ? (
+          <>
+            <div className="flex h-auto max-h-none flex-col gap-4 overflow-visible border-t border-slate-800 bg-black p-6 animate-fadeIn">
+              <AuditReportIdentity
+                title={auditTitle}
+                subtitle={auditSubtitle}
+                actions={
+                  <>
+                    {!isFolder && liveProject?.id && publicProfileUsername ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyProjectLink()}
+                        className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-200 transition hover:border-cyan-400/50 hover:text-cyan-100"
+                      >
+                        {isProjectLinkCopied ? 'Copied!' : 'Copy Link'}
+                      </button>
+                    ) : null}
+                    {!isFolder ? (
+                      <span className="rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-cyan-400">
+                        {fileTypeBadge}
+                      </span>
+                    ) : null}
+                  </>
+                }
               />
+
+              {isWorkspaceAuditEmptyState ? (
+                <div className="flex flex-col items-center gap-4">
+                  <div className="w-full max-w-[240px]">
+                    <AuditScoreGauge score={score} />
+                  </div>
+                  <section className="w-full rounded-xl border border-cyan-400/20 bg-cyan-500/[0.04] px-6 py-8 text-center shadow-[0_0_28px_rgba(34,211,238,0.06)]">
+                    <p className="mx-auto max-w-2xl text-sm leading-6 text-slate-300">
+                      This preliminary assessment is based on the workspace file average. Run a full workspace audit for evidence-based findings and engineering directives.
+                    </p>
+                    {canVerify && onReAudit ? (
+                      <button
+                        type="button"
+                        onClick={onReAudit}
+                        disabled={verificationInProgress}
+                        aria-busy={verificationInProgress}
+                        className="mt-5 rounded-full bg-cyan-500 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.22)] transition hover:bg-cyan-400 disabled:cursor-wait disabled:opacity-60"
+                      >
+                        {verificationInProgress ? 'Generating Workspace Audit...' : 'Generate Workspace Audit'}
+                      </button>
+                    ) : null}
+                  </section>
+                </div>
+              ) : auditMode === 'proof' ? (
+                <section id="proof-of-work-panel" role="tabpanel" aria-labelledby="proof-of-work-tab" className="space-y-4">
+                  <AuditSummary summary={executiveSummaryMarkdown} />
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadFullReport()}
+                      disabled={isDownloadingReport}
+                      className="inline-flex items-center rounded-full border border-cyan-400/50 bg-cyan-500/20 px-4 py-2 text-xs font-bold text-cyan-50 shadow-[0_0_18px_rgba(34,211,238,0.12)] transition hover:border-cyan-300 hover:bg-cyan-500/30 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {isDownloadingReport ? 'Preparing Full Report...' : 'Download Summary'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsShareModalOpen(true)}
+                      disabled={!publicProjectShareUrl}
+                      className="inline-flex items-center rounded-full border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:border-sky-400/50 hover:bg-sky-500/10 hover:text-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
+                      aria-label={`Share your ${score} out of 100 MeliusAI engineering audit`}
+                    >
+                      Share Audit
+                    </button>
+                    {renderReAuditButton()}
+                  </div>
+                  <ProofOfWorkHighlights score={score} strengths={pros} />
+                </section>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap justify-end gap-2">{renderReAuditButton()}</div>
+                  <UpskillingWorkspace
+                    weaknesses={weaknesses}
+                    directives={recommendations}
+                    canViewRecommendations={canViewRecommendations}
+                    showAllWeaknesses={showAllWeaknesses}
+                    onShowAllWeaknessesChange={setShowAllWeaknesses}
+                  />
+                  {canVerify && (!isFolder || (onReAudit && !isWorkspaceAuditEmptyState)) ? (
+                    <section className="rounded-xl border border-cyan-500/15 bg-cyan-500/[0.035] px-4 py-4 text-center">
+                      <p className="text-sm leading-6 text-slate-300">Applied the fixes? Re-audit with MeliusAI to verify the updated engineering work.</p>
+                      <div className="mt-3 flex justify-center">{renderReAuditButton()}</div>
+                    </section>
+                  ) : null}
+                </div>
+              )}
+
+              {downloadFeedback ? (
+                <p className="m-0 text-right text-xs text-slate-400" role="status" aria-live="polite">
+                  {downloadFeedback}
+                </p>
+              ) : null}
             </div>
-          )}
-        </div>
-        )}
+
+            <div
+              id={AUDIT_CAPTURE_TARGET_ID}
+              ref={auditCaptureRef}
+              aria-hidden="true"
+              className="fixed left-[-10000px] top-0 w-[1024px] bg-black p-6 text-left"
+            >
+              <div className="flex flex-col gap-4">
+                <AuditReportIdentity title={auditTitle} subtitle={auditSubtitle} />
+                <AuditSummary summary={executiveSummaryMarkdown} />
+                <ProofOfWorkHighlights score={score} strengths={pros} />
+              </div>
+            </div>
+          </>
+        ) : null}
       </div>
 
       {isShareModalOpen && publicProjectShareUrl ? (
