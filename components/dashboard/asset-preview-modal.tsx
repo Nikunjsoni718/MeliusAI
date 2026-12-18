@@ -428,17 +428,12 @@ function UpskillingWorkspace({
     : weaknesses.slice(0, AUDIT_REPORT_VISIBLE_ITEMS_LIMIT);
 
   return (
-    <section id="upskilling-panel" role="tabpanel" aria-labelledby="upskilling-tab" className="rounded-xl border border-rose-500/25 bg-rose-950/25 p-4">
+    <section id="findings-panel" role="tabpanel" aria-labelledby="findings-tab" className="rounded-xl border border-rose-500/10 bg-rose-500/[0.02] p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
-          <h3 className="text-[10px] font-bold uppercase tracking-[0.2em] text-rose-200">Areas of Improvement</h3>
+          <h3 className="text-[10px] font-bold uppercase tracking-[0.2em] text-rose-200">Areas for Improvement</h3>
           {canViewRecommendations ? <p className="mt-1 text-xs leading-5 text-slate-400">Apply the concrete fixes below, then run a fresh audit to verify the result.</p> : null}
         </div>
-        {canViewRecommendations ? (
-          <span className="rounded-full border border-cyan-500/20 bg-cyan-500/[0.07] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-cyan-200">
-            Owner workspace
-          </span>
-        ) : null}
       </div>
       <div className="mt-3 space-y-3">
         {weaknesses.length > 0 ? visibleWeaknesses.map((item, index) => {
@@ -448,8 +443,8 @@ function UpskillingWorkspace({
           const isExpanded = openFindingKeys.has(findingKey);
 
           return (
-            <article key={findingKey} className="rounded-lg border border-rose-500/20 bg-rose-950/35 p-3">
-              <p className="text-sm leading-relaxed text-rose-50">{item.text}</p>
+            <article key={findingKey} className="rounded-lg border border-rose-500/10 bg-rose-500/[0.025] p-3">
+              <p className="text-sm leading-relaxed text-white">{item.text}</p>
               {item.location ? (
                 <dl className="mt-3 text-xs leading-5 text-slate-400">
                   <div className="min-w-0">
@@ -471,7 +466,7 @@ function UpskillingWorkspace({
                     aria-expanded={isExpanded}
                     aria-controls={directiveRegionId}
                     data-image-export-ignore="true"
-                    className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-rose-200 transition hover:text-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+                    className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-cyan-500/20 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-400 transition hover:bg-cyan-500/15 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
                   >
                     <span>{isExpanded ? 'Hide recommendation' : 'View recommendation'}</span>
                     <ChevronDown aria-hidden="true" className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
@@ -980,38 +975,38 @@ export function AssetPreviewModal({
           {!isCodeOnlyWorkspaceFile ? (
             <div
               role="tablist"
-              aria-label="Audit report view"
+              aria-label="Scorecard and findings views"
               className="inline-flex rounded-full border border-slate-700/80 bg-slate-900/90 p-1 shadow-inner shadow-black/30"
             >
               <button
-                id="proof-of-work-tab"
+                id="scorecard-tab"
                 type="button"
                 role="tab"
                 aria-selected={auditMode === 'proof'}
-                aria-controls="proof-of-work-panel"
+                aria-controls="scorecard-panel"
                 onClick={() => setAuditMode('proof')}
-                className={`rounded-full px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.12em] transition max-md:px-2.5 ${
+                className={`rounded-full border border-transparent px-3 py-1.5 text-[11px] font-medium transition max-md:px-2.5 ${
                   auditMode === 'proof'
-                    ? 'bg-cyan-500 text-slate-950 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
+                    ? 'border-cyan-500/30 bg-cyan-500/15 text-cyan-100'
                     : 'text-slate-400 hover:text-cyan-100'
                 }`}
               >
-                Proof of Work
+                Scorecard
               </button>
               <button
-                id="upskilling-tab"
+                id="findings-tab"
                 type="button"
                 role="tab"
                 aria-selected={auditMode === 'upskilling'}
-                aria-controls="upskilling-panel"
+                aria-controls="findings-panel"
                 onClick={() => setAuditMode('upskilling')}
-                className={`rounded-full px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.12em] transition max-md:px-2.5 ${
+                className={`rounded-full border border-transparent px-3 py-1.5 text-[11px] font-medium transition max-md:px-2.5 ${
                   auditMode === 'upskilling'
-                    ? 'bg-cyan-500 text-slate-950 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
+                    ? 'border-cyan-500/30 bg-cyan-500/15 text-cyan-100'
                     : 'text-slate-400 hover:text-cyan-100'
                 }`}
               >
-                Upskilling
+                Findings
               </button>
             </div>
           ) : null}
@@ -1134,7 +1129,7 @@ export function AssetPreviewModal({
                   </section>
                 </div>
               ) : auditMode === 'proof' ? (
-                <section id="proof-of-work-panel" role="tabpanel" aria-labelledby="proof-of-work-tab" className="space-y-4">
+                <section id="scorecard-panel" role="tabpanel" aria-labelledby="scorecard-tab" className="space-y-4">
                   <AuditSummary summary={executiveSummaryMarkdown} />
                   <div className="flex flex-wrap justify-end gap-2">
                     <button
