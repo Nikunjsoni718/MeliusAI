@@ -1,7 +1,7 @@
 'use client';
 
 import Image from 'next/image';
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -420,64 +420,70 @@ function UpskillingWorkspace({
   showAllWeaknesses: boolean;
   onShowAllWeaknessesChange: (value: boolean) => void;
 }) {
+  const directiveIdPrefix = useId();
+  const [openFindingKeys, setOpenFindingKeys] = useState<Set<string>>(() => new Set());
   const remainingCount = weaknesses.length - AUDIT_REPORT_VISIBLE_ITEMS_LIMIT;
   const visibleWeaknesses = showAllWeaknesses
     ? weaknesses
     : weaknesses.slice(0, AUDIT_REPORT_VISIBLE_ITEMS_LIMIT);
 
   return (
-    <section id="upskilling-panel" role="tabpanel" aria-labelledby="upskilling-tab" className="rounded-xl border border-rose-500/10 bg-rose-500/[0.02] p-4">
+    <section id="upskilling-panel" role="tabpanel" aria-labelledby="upskilling-tab" className="rounded-xl border border-rose-500/25 bg-rose-950/25 p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <h3 className="text-[10px] font-bold uppercase tracking-[0.2em] text-rose-200">Areas of Improvement</h3>
-          <p className="mt-1 text-xs leading-5 text-slate-400">Apply the concrete fixes below, then run a fresh audit to verify the result.</p>
+          {canViewRecommendations ? <p className="mt-1 text-xs leading-5 text-slate-400">Apply the concrete fixes below, then run a fresh audit to verify the result.</p> : null}
         </div>
         {canViewRecommendations ? (
           <span className="rounded-full border border-cyan-500/20 bg-cyan-500/[0.07] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-cyan-200">
             Owner workspace
           </span>
-        ) : (
-          <span className="rounded-full border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
-            Remediation owner-only
-          </span>
-        )}
+        ) : null}
       </div>
       <div className="mt-3 space-y-3">
         {weaknesses.length > 0 ? visibleWeaknesses.map((item, index) => {
           const findingKey = `${item.findingId ?? item.text}-${index}`;
           const directive = resolveAuditDirective(item, index, directives);
+          const directiveRegionId = `${directiveIdPrefix}-directive-${index}`;
+          const isExpanded = openFindingKeys.has(findingKey);
 
           return (
-            <article key={findingKey} className="rounded-lg border border-rose-500/10 bg-rose-500/[0.025] p-4">
-              <p className="text-sm leading-relaxed text-white">{item.text}</p>
-              {item.scope || item.location ? (
-                <dl className="mt-3 grid gap-1 text-xs leading-5 text-slate-400 sm:grid-cols-2">
-                  {item.scope ? (
-                    <div className="min-w-0">
-                      <dt className="inline font-semibold text-slate-300">Scope: </dt>
-                      <dd className="inline break-words">{item.scope}</dd>
-                    </div>
-                  ) : null}
-                  {item.location ? (
-                    <div className="min-w-0">
-                      <dt className="inline font-semibold text-slate-300">File: </dt>
-                      <dd className="inline break-words font-mono text-[11px] text-cyan-100/80">{item.location}</dd>
-                    </div>
-                  ) : null}
+            <article key={findingKey} className="rounded-lg border border-rose-500/20 bg-rose-950/35 p-3">
+              <p className="text-sm leading-relaxed text-rose-50">{item.text}</p>
+              {item.location ? (
+                <dl className="mt-3 text-xs leading-5 text-slate-400">
+                  <div className="min-w-0">
+                    <dt className="inline font-semibold text-slate-300">File: </dt>
+                    <dd className="inline break-words font-mono text-[11px] text-cyan-100/80">{item.location}</dd>
+                  </div>
                 </dl>
               ) : null}
               {canViewRecommendations && directive ? (
-                <div className="mt-3 rounded-r-md rounded-bl-md border-l-4 border-cyan-500 bg-cyan-900/10 p-4">
-                  <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-300">Actionable Steps</p>
-                  <p className="mt-2 text-sm leading-relaxed text-gray-300">{directive.text}</p>
-                </div>
-              ) : canViewRecommendations ? (
-                <p className="mt-3 text-xs italic leading-5 text-slate-500">No specific action step was generated for this finding.</p>
-              ) : (
-                <p className="mt-3 rounded-md border border-slate-800 bg-slate-950/50 px-3 py-2 text-xs leading-5 text-slate-500">
-                  Actionable Steps are available only to the project owner.
-                </p>
-              )}
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setOpenFindingKeys((current) => {
+                      const next = new Set(current);
+                      if (next.has(findingKey)) next.delete(findingKey);
+                      else next.add(findingKey);
+                      return next;
+                    })}
+                    aria-expanded={isExpanded}
+                    aria-controls={directiveRegionId}
+                    data-image-export-ignore="true"
+                    className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-rose-200 transition hover:text-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+                  >
+                    <span>{isExpanded ? 'Hide recommendation' : 'View recommendation'}</span>
+                    <ChevronDown aria-hidden="true" className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+                  </button>
+                  {isExpanded ? (
+                    <div id={directiveRegionId} role="region" data-html2canvas-ignore="true" data-image-export-ignore="true" className="mt-3 rounded-r-md rounded-bl-md border-l-4 border-cyan-500 bg-cyan-900/10 p-4">
+                      <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-300">Actionable Steps</p>
+                      <p className="mt-2 text-sm leading-relaxed text-gray-300">{directive.text}</p>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
             </article>
           );
         }) : <p className="text-xs italic text-slate-500">No verified findings were generated.</p>}
