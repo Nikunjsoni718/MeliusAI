@@ -10,12 +10,14 @@ export type NormalizedAuditReport = {
 export const AUDIT_SCORE_CEILING = 98;
 
 export type AuditSeverity = 'CRITICAL' | 'WARNING' | 'OPTIMIZATION';
+export type AuditSeverityTier = 'critical' | 'high' | 'medium' | 'low';
 export type AuditImpactArea = 'security' | 'reliability' | 'performance' | 'maintainability' | 'operability';
 
 export type AuditFinding = {
   text: string;
   findingId?: string;
   severity?: AuditSeverity;
+  severityTier?: AuditSeverityTier;
   penalty?: number;
   scope?: string;
   location?: string;
@@ -241,6 +243,13 @@ function normalizeSeverity(value: unknown): AuditSeverity | undefined {
     : undefined;
 }
 
+function normalizeSeverityTier(value: unknown): AuditSeverityTier | undefined {
+  const tier = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (tier === 'critical' || tier === 'high' || tier === 'medium' || tier === 'low') return tier;
+  if (tier === 'minor' || tier === 'info') return 'low';
+  return undefined;
+}
+
 const AUDIT_PENALTY_RANGES: Record<AuditSeverity, readonly [number, number]> = {
   CRITICAL: [11, 13],
   WARNING: [4, 6],
@@ -334,6 +343,9 @@ function normalizeAuditFinding(value: unknown): AuditFinding | null {
     ? rawFindingId.trim()
     : undefined;
   const severity = normalizeSeverity(record.severity) ?? severityFromLegacyImpact(record.impactScore ?? record.impact_score);
+  const severityTier = normalizeSeverityTier(record.severityTier ?? record.severity_tier) ??
+    normalizeSeverityTier(record.severity) ??
+    (severity === 'CRITICAL' ? 'critical' : severity === 'WARNING' ? 'medium' : severity === 'OPTIMIZATION' ? 'low' : undefined);
   const penalty = severity ? normalizePenalty(record.penalty, severity) : undefined;
   const scope = typeof record.scope === 'string' && record.scope.trim() ? record.scope.trim() : undefined;
   const location = typeof record.location === 'string' && record.location.trim() ? record.location.trim() : undefined;
@@ -349,6 +361,7 @@ function normalizeAuditFinding(value: unknown): AuditFinding | null {
     text,
     ...(findingId !== undefined ? { findingId } : {}),
     ...(severity !== undefined ? { severity } : {}),
+    ...(severityTier !== undefined ? { severityTier } : {}),
     ...(penalty !== undefined ? { penalty } : {}),
     ...(scope !== undefined ? { scope } : {}),
     ...(location !== undefined ? { location } : {}),
@@ -470,6 +483,27 @@ function getItems(
   return [];
 }
 
+function getExplicitStrengths(sources: Record<string, unknown>[]): AuditFinding[] | null {
+  const keys = ['strengths', 'pros', 'systemic_strengths', 'systemicStrengths'];
+  for (const source of sources) {
+    for (const key of keys) {
+      if (Array.isArray(source[key])) return normalizeAuditFindings(source[key]);
+    }
+    for (const key of ['audit_findings', 'auditFindings', 'finding_impacts', 'findingImpacts']) {
+      const details = asRecord(source[key]) ?? parseJsonRecord(source[key]);
+      if (!details) continue;
+      for (const itemKey of keys) {
+        if (Array.isArray(details[itemKey])) return normalizeAuditFindings(details[itemKey]);
+      }
+    }
+  }
+  return null;
+}
+
+export function hasExplicitAuditStrengths(value: unknown): boolean {
+  return getExplicitStrengths(collectAuditSources(value)) !== null;
+}
+
 function getFindingItems(
   sources: Record<string, unknown>[],
   keys: readonly string[],
@@ -548,7 +582,8 @@ export function normalizeAuditReport(value: unknown): NormalizedAuditReport {
     reportTexts
   );
 
-  const strengths = getItems(
+  const explicitStrengths = getExplicitStrengths(sources);
+  const strengths = explicitStrengths?.map((finding) => finding.text) ?? getItems(
     sources,
     ['strengths', 'pros', 'systemic_strengths', 'systemicStrengths'],
     'strengths',
@@ -566,7 +601,7 @@ export function normalizeAuditReport(value: unknown): NormalizedAuditReport {
     weaknesses,
     recommendations: normalizedRecommendations,
     findings: {
-      strengths: getFindingItems(
+      strengths: explicitStrengths?.length === 0 ? [] : getFindingItems(
         sources,
         ['strengths', 'pros', 'systemic_strengths', 'systemicStrengths'],
         strengths

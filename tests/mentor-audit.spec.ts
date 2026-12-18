@@ -41,7 +41,8 @@ function finding(
   isCatastrophic = false,
   penalty = severity === 'CRITICAL' ? 12 : severity === 'WARNING' ? 5 : 1
 ) {
-  return { findingId, text, severity, penalty, scope: productionScope, location: productionLocation, isCatastrophic };
+  const severityTier = severity === 'CRITICAL' ? 'critical' as const : severity === 'WARNING' ? 'medium' as const : 'low' as const;
+  return { findingId, text, severity, severityTier, penalty, scope: productionScope, location: productionLocation, isCatastrophic };
 }
 
 test('repository prompts require production proof and mechanical remediation', () => {
@@ -66,7 +67,7 @@ test('repository prompts require production proof and mechanical remediation', (
   expect(prompt).toContain('every directive starts with an imperative action verb');
   expect(prompt).toContain('cross-check every candidate against all findings');
   expect(prompt).toContain('never praise a security, reliability, or architecture mechanism');
-  expect(prompt).toContain('five strongest verified architectural strengths');
+  expect(prompt).toContain('0 to 5 distinct verified strengths');
   expect(prompt).toContain('five highest-priority unique findings');
   expect(prompt).toContain('"auditSummary"');
   expect(prompt).not.toContain('impactArea');
@@ -147,6 +148,25 @@ test('asset verification adapts canonical evidence telemetry to existing result 
   expect(result.deltaSummary).toBe('Audit compiled from verified telemetry.');
 });
 
+test('asset audits preserve a high severity tier and permit zero through five strengths', async () => {
+  for (let count = 0; count <= 6; count += 1) {
+    const highFinding = { ...finding('F1', 'In API route: request.body.email is passed to createUser without validation.', 'WARNING'), severityTier: 'high' };
+    const payload = {
+      auditSummary: 'The production route has a verified request-validation gap while service ownership remains isolated.',
+      strengths: Array.from({ length: count }, (_, index) => `In service${index}.ts: service ${index} isolates its persistence boundary.`),
+      findings: [highFinding],
+      directives: [{ directiveId: 'D1', findingId: 'F1', text: 'Add userSchema.parse(request.body) before createUser in app/api/users/route.ts' }],
+    };
+    const fetchImpl = (async () => new Response(
+      JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )) as typeof fetch;
+    const result = await verifyMeliusAsset({ assetName: 'app/api/users/route.ts', content: 'export async function POST() {}', apiKey: 'test-key', fetchImpl });
+    expect(result.strengths).toHaveLength(Math.min(count, 5));
+    expect(result.findingImpacts.cons[0]).toMatchObject({ severity: 'WARNING', severityTier: 'high' });
+  }
+});
+
 test('vault analysis calculates its assessment after severity classification', async () => {
   const providerPayload = {
     auditSummary: 'The supplied route description establishes its API boundary and exposes one verified validation risk.',
@@ -216,6 +236,7 @@ test('asset verification collapses exact duplicate root causes and linked direct
     findingId: 'F1',
     text: 'Across frontend: searchTerm is passed to dangerouslySetInnerHTML in app/preview.tsx.',
     severity: 'WARNING' as const,
+    severityTier: 'medium' as const,
     penalty: 5,
     scope: 'Across frontend: preview rendering',
     location: 'app/preview.tsx: dangerouslySetInnerHTML',

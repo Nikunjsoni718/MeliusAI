@@ -34,6 +34,7 @@ type AuditPayload = {
       findingId: string;
       text: string;
       severity: 'CRITICAL' | 'WARNING' | 'OPTIMIZATION';
+      severityTier?: 'critical' | 'high' | 'medium' | 'low';
       penalty: number;
       scope?: string;
       location?: string;

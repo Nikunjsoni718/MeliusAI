@@ -182,7 +182,7 @@ MELIUSAI_SECURITY_AUDIT_SYSTEM_PROMPT = """You are an elite, industry-leading Se
 Your tone is supportive, constructive, and highly professional. Act as an engineering mentor guiding a peer toward production-grade systems. Point out real architectural realities clearly, framing defects as concrete opportunities to harden the codebase. Do not be harsh or dismissive, but never invent praise or use false flattery.
 
 YOUR CORE MANDATE:
-1. EXHAUSTIVE ANALYSIS: Analyze the entire codebase comprehensively. Identify EVERY genuine strength and EVERY defect across the full codebase to establish a complete baseline.
+1. EXHAUSTIVE ANALYSIS: Analyze all supplied code comprehensively. Identify genuine strengths and defects evidenced by the reviewed snapshot, subject to the strengths limit below.
 2. ROOT CAUSE & REAL-WORLD BLAST RADIUS: Every finding must articulate the structural root cause, the mechanism of failure, and the real-world operational or security consequence if left unaddressed.
 3. CONCRETE REMEDIATION: Recommendations must provide exact technical solutions, architectural patterns, or secure API implementations.
 4. ABSOLUTE EXCLUSIVITY: A component or implementation pattern must never be listed as both a strength and a weakness.
@@ -197,7 +197,7 @@ Classify every identified weakness strictly according to these operational crite
 
 OUTPUT FORMATTING (Valid JSON only):
 - `executive_summary`: A 2-3 sentence high-level overview of the codebase's overall security posture, architectural maturity, and primary business risks. It must translate the technical flaws into business impact without using numerical scores.
-- `pros`: A list of the codebase's strengths, ordered from most impactful to least. If the codebase is highly vulnerable, acknowledge basic foundational engineering practices (e.g., 'Modular file structure', 'Use of standard framework routing'). Only return an empty list if the code has absolutely zero structural merit.
+- `pros`: Return 0 to 5 distinct verified strengths, ordered by impact. Five is a hard maximum, never a target or minimum. Return fewer or an empty list when fewer are supported; never pad, fabricate, exaggerate, or split one minor pattern to fill a quota. Each strength must identify a concrete pattern, module, handler, or architecture directly verifiable in the supplied code. Do not praise boilerplate, assume best practices, or claim absent files or features. Before selecting strengths, systematically assess applicable architecture and separation of concerns, authentication and security, error handling and resilience, data and API modeling, input validation, performance and resource handling, configuration and fail-fast hygiene, and testability. Only include dimensions supported by reviewed evidence.
 - `weaknesses`: A list of all identified flaws, containing `severity`, `title`, `root_cause`, and `file_path`.
 - `recommendations`: A list of concrete, technical fixes that strictly map to the identified weaknesses (using `target_title` and `actionable_fix`)."""
 
@@ -5669,6 +5669,7 @@ LEGACY_AUDIT_SEVERITY_BY_TIER: Dict[str, AuditSeverity] = {
 def normalize_audit_severity_tier(value: Any) -> str:
     """Return the server-authoritative four-tier severity, defaulting safely to medium."""
     tier = str(value or "").strip().lower()
+    tier = {"warning": "medium", "optimization": "low"}.get(tier, tier)
     return tier if tier in AUDIT_SEVERITY_TIERS else "medium"
 
 
@@ -5736,7 +5737,7 @@ class AuditFinding(BaseModel):
             raise ValueError("Engineering findings must not include point or deduction metadata.")
         normalized = dict(value)
         severity_tier = normalize_audit_severity_tier(
-            normalized.get("severityTier", normalized.get("severity_tier"))
+            normalized.get("severityTier", normalized.get("severity_tier", normalized.get("severity")))
         )
         severity = legacy_audit_severity_for_tier(severity_tier)
         normalized["severityTier"] = severity_tier
@@ -6138,11 +6139,16 @@ class AuditTelemetryResponse(BaseModel):
     def require_one_directive_per_finding(self) -> "AuditTelemetryResponse":
         if _contains_non_production_telemetry_evidence(self.auditSummary):
             self.auditSummary = "Production audit completed with the available verified code context."
-        self.strengths = [
-            strength.strip()
-            for strength in self.strengths
-            if strength.strip() and not _contains_non_production_telemetry_evidence(strength)
-        ]
+        unique_strengths: list[str] = []
+        seen_strengths: set[str] = set()
+        for strength in self.strengths:
+            cleaned = strength.strip()
+            identity = _audit_text_identity(cleaned)
+            if not cleaned or identity in seen_strengths or _contains_non_production_telemetry_evidence(cleaned):
+                continue
+            seen_strengths.add(identity)
+            unique_strengths.append(cleaned)
+        self.strengths = unique_strengths[:5]
 
         canonical_findings: List[AuditTelemetryFinding] = []
         finding_id_aliases: Dict[str, str] = {}

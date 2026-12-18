@@ -9,6 +9,7 @@ import { ChevronDown } from 'lucide-react';
 
 import { ShareScoreModal } from '@/components/dashboard/share-score-modal';
 import {
+  hasExplicitAuditStrengths,
   normalizeAuditReport,
   resolveAuditDirective,
   type AuditFinding,
@@ -391,7 +392,7 @@ function MetricList({ title, items }: { title: string; items: AuditFinding[] }) 
             </li>
           ))
         ) : (
-          <li className="text-xs italic leading-relaxed text-slate-500">No entries generated yet.</li>
+          <li className="text-xs italic leading-relaxed text-slate-500">No verified strengths were identified.</li>
         )}
       </ul>
     </div>
@@ -443,7 +444,15 @@ function UpskillingWorkspace({
           const isExpanded = openFindingKeys.has(findingKey);
 
           return (
-            <article key={findingKey} className="rounded-lg border border-rose-500/10 bg-rose-500/[0.025] p-3">
+            <article key={findingKey} className={`rounded-lg border p-3 ${
+              item.severityTier === 'critical' || item.severityTier === 'high'
+                ? 'border-red-500/25 bg-red-950/20'
+                : item.severityTier === 'medium'
+                  ? 'border-orange-500/25 bg-orange-950/20'
+                  : item.severityTier === 'low'
+                    ? 'border-yellow-500/20 bg-yellow-950/15'
+                    : 'border-rose-500/10 bg-rose-500/[0.025]'
+            }`}>
               <p className="text-sm leading-relaxed text-white">{item.text}</p>
               {item.location ? (
                 <dl className="mt-3 text-xs leading-5 text-slate-400">
@@ -853,12 +862,15 @@ export function AssetPreviewModal({
       }
 
       const normalizedResponse = normalizeAuditReport(data);
+      const strengthResponse = data.report && hasExplicitAuditStrengths(data.report)
+        ? normalizeAuditReport(data.report)
+        : normalizedResponse;
       const existingAudit = normalizeAuditReport(liveProject);
       const normalizedScore = normalizedResponse.score ?? existingAudit.score;
       const executiveSummary = normalizedResponse.summary || existingAudit.summary;
       const strengthsList =
-        normalizedResponse.strengths.length > 0
-          ? normalizedResponse.strengths
+        hasExplicitAuditStrengths(data) || normalizedResponse.strengths.length > 0
+          ? strengthResponse.strengths
           : existingAudit.strengths;
       const weaknessesList =
         normalizedResponse.weaknesses.length > 0

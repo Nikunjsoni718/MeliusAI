@@ -94,8 +94,9 @@ class GeminiAuditPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("`recommendations`", prompt)
         self.assertIn("`executive_summary`", prompt)
         self.assertIn("overall security posture, architectural maturity, and primary business risks", prompt)
-        self.assertIn("acknowledge basic foundational engineering practices", prompt)
-        self.assertIn("Only return an empty list if the code has absolutely zero structural merit", prompt)
+        self.assertIn("0 to 5 distinct verified strengths", prompt)
+        self.assertIn("never a target or minimum", prompt)
+        self.assertIn("authentication and security", prompt)
         self.assertIn("`severity`, `title`, `root_cause`, and `file_path`", prompt)
         self.assertNotIn("Top 5", prompt)
         self.assertNotIn("return 5", prompt.lower())
@@ -269,7 +270,7 @@ class GeminiAuditPromptTests(unittest.IsolatedAsyncioTestCase):
 
         telemetry = main.AuditTelemetryResponse.model_validate(payload)
 
-        self.assertEqual(len(telemetry.strengths), 6)
+        self.assertEqual(len(telemetry.strengths), 5)
         self.assertEqual(
             [finding.findingId for finding in telemetry.findings],
             ["F6", "F3", "F5", "F2", "F4", "F1"],
@@ -278,6 +279,16 @@ class GeminiAuditPromptTests(unittest.IsolatedAsyncioTestCase):
             {directive.findingId for directive in telemetry.directives},
             {"F1", "F2", "F3", "F4", "F5", "F6"},
         )
+
+    def test_strengths_allow_zero_through_five_and_cap_deduplicated_output(self):
+        for count in range(7):
+            with self.subTest(count=count):
+                payload = self.telemetry_payload()
+                payload["strengths"] = [f"In service{index}.ts: boundary {index} is isolated." for index in range(count)]
+                result = main.AuditTelemetryResponse.model_validate(payload)
+                self.assertEqual(len(result.strengths), min(count, 5))
+        payload["strengths"] = ["In app.ts: handler isolates persistence.", "  in app.ts: handler isolates persistence.  "]
+        self.assertEqual(len(main.AuditTelemetryResponse.model_validate(payload).strengths), 1)
 
     def test_exhaustive_response_scores_all_evidence_but_exposes_only_five(self):
         payload = {
@@ -323,7 +334,7 @@ class GeminiAuditPromptTests(unittest.IsolatedAsyncioTestCase):
             "Concrete production root cause 3.",
         )
         self.assertEqual(report["finding_impacts"]["cons"][0]["file_path"], "app/source3.ts")
-        self.assertEqual(len(report["finding_impacts"]["all_pros"]), 6)
+        self.assertEqual(len(report["finding_impacts"]["all_pros"]), 5)
         self.assertEqual(len(report["finding_impacts"]["all_cons"]), 6)
         self.assertEqual(len(report["finding_impacts"]["all_recommendations"]), 6)
 
