@@ -10113,7 +10113,7 @@ def build_verified_repository_report(folder_audit: Dict[str, Any]) -> Dict[str, 
         ),
     }
     return {
-        "score": calculate_audit_score(full_impacts),
+        "score": min(98, calculate_audit_score(full_impacts)),
         "delta_summary": str(
             folder_audit.get("delta_summary") or "Repository audit completed."
         ),
@@ -10179,6 +10179,7 @@ async def persist_full_github_audit_baseline(
     branch: str,
     commit_sha: str,
     folder_audit: Dict[str, Any],
+    score: int | None = None,
 ) -> Dict[str, Any]:
     """Finalize a stored-file full audit as the next incremental audit anchor."""
     normalized_repository = github_diffs.normalize_repository(repository)
@@ -10211,11 +10212,14 @@ async def persist_full_github_audit_baseline(
         github_diffs.CumulativeDiff(0, 0, []),
         audit_kind="baseline",
     )
+    report = build_verified_repository_report(folder_audit)
+    if score is not None:
+        report["score"] = score
     return await github_diffs.finalize_verified_audit(
         service_client,
         state,
         diff_record["id"],
-        build_verified_repository_report(folder_audit),
+        report,
     )
 
 
@@ -10536,6 +10540,7 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
             result = build_incremental_folder_audit_result(incremental_report)
         if baseline or not no_changes:
             report = build_verified_repository_report(result["folder_audit"])
+        report["score"] = min(98, int(report["score"]))
         committed = await github_diffs.finalize_verified_audit(service, state, diff_record["id"], report)
         if baseline:
             try:
@@ -10882,28 +10887,22 @@ async def run_project_baseline_audit(
                 commit_sha=commit_sha,
             )
 
-        try:
-            folder_update_response = await run_in_audit_thread(
-                lambda: supabase_client.table("project_folders")
-                .update(db_payload)
-                .eq("id", folder_id)
-                .eq("user_id", requested_user_id)
-                .execute()
-            )
-            if isinstance(folder_update_response.data, list) and not folder_update_response.data:
-                logger.error(
-                    "project_audit.folder_persist_no_row folder_id=%s payload=%s",
-                    folder_id,
-                    db_payload,
+        db_payload["score"] = db_payload["evaluation_score"] = min(98, db_payload["evaluation_score"])
+        parsed_project_summary["evaluated_score"] = db_payload["evaluation_score"]
+        orchestration_result["folder_score"] = db_payload["evaluation_score"]
+        if github_audit_anchor is None:
+            try:
+                await run_in_audit_thread(
+                    lambda: supabase_client.rpc("commit_repository_audit", {
+                        "p_folder_id": folder_id,
+                        "p_user_id": requested_user_id,
+                        "p_payload": db_payload,
+                        "p_event_id": str(uuid.uuid4()),
+                    }).execute()
                 )
-        except Exception as folder_persist_error:
-            logger.error(
-                "project_audit.folder_persist_failed folder_id=%s payload=%s error=%s",
-                folder_id,
-                db_payload,
-                folder_persist_error,
-                exc_info=True,
-            )
+            except Exception as folder_persist_error:
+                logger.exception("project_audit.folder_persist_failed folder_id=%s", folder_id)
+                raise HTTPException(status_code=502, detail="The repository audit and its score history could not be saved.") from folder_persist_error
 
         snapshot_failures: list[str] = []
         baseline_anchor_failures: list[str] = []
@@ -10918,6 +10917,7 @@ async def run_project_baseline_audit(
                     branch=branch,
                     commit_sha=commit_sha,
                     folder_audit=parsed_project_summary,
+                    score=db_payload["evaluation_score"],
                 )
                 logger.info(
                     "project_audit.full_baseline_saved folder_id=%s repository=%s "
@@ -10937,7 +10937,7 @@ async def run_project_baseline_audit(
                     baseline_anchor_error.code,
                     exc_info=True,
                 )
-                baseline_anchor_failures.append(baseline_anchor_error.code)
+                raise HTTPException(status_code=502, detail="The repository audit and its score history could not be saved.") from baseline_anchor_error
             except Exception:
                 logger.exception(
                     "project_audit.full_baseline_persist_failed folder_id=%s "
@@ -10946,7 +10946,7 @@ async def run_project_baseline_audit(
                     repository,
                     commit_sha,
                 )
-                baseline_anchor_failures.append("DIFF_PERSISTENCE_FAILED")
+                raise HTTPException(status_code=502, detail="The repository audit and its score history could not be saved.")
 
         orchestration_result["persistence_warnings"] = {
             "file_update_failures": file_update_failures,
@@ -11898,6 +11898,75 @@ async def resolve_spectator_request_user(
     return verified_user_id, "authenticated"
 
 
+@app.get("/api/repository-score-history/{folder_id}")
+async def repository_score_history(
+    folder_id: UUID,
+    request: Request,
+    token: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    service = get_supabase_spectate_client()
+    if service is None:
+        raise HTTPException(status_code=503, detail="Score history is unavailable.")
+    folder_key = str(folder_id)
+    try:
+        viewer_id, _ = await resolve_spectator_request_user(request, token, service)
+        folder_response = await run_spectate_profile_query(
+            lambda: service.table("project_folders").select("id,user_id,has_been_audited,evaluation_score,score")
+            .eq("id", folder_key).limit(1).execute(), operation_name="score_history_folder"
+        )
+        folders = folder_response.data or []
+        if not folders:
+            raise HTTPException(status_code=404, detail="Repository not found.")
+        folder = folders[0]
+        owner_id = str(folder.get("user_id") or "")
+        if not viewer_id or str(viewer_id) != owner_id:
+            profile_response, file_response = await asyncio.gather(
+                run_spectate_profile_query(
+                    lambda: service.table("profiles").select("public_profile_enabled,public_scorecard_enabled")
+                    .eq("id", owner_id).limit(1).execute(), operation_name="score_history_profile"
+                ),
+                run_spectate_profile_query(
+                    lambda: service.table("projects").select("id").eq("user_id", owner_id)
+                    .eq("folder_id", folder_key).eq("is_public", True).limit(1).execute(),
+                    operation_name="score_history_public_file"
+                ),
+            )
+            profiles = profile_response.data or []
+            if not profiles or not file_response.data:
+                raise HTTPException(status_code=404, detail="Repository not found.")
+            profile = dict(profiles[0])
+            normalize_spectator_profile_preferences(profile)
+            if profile.get("public_profile_enabled") is not True or profile.get("public_scorecard_enabled") is not True:
+                raise HTTPException(status_code=404, detail="Repository not found.")
+
+        # Include an extra day so client/server clock skew cannot drop a point
+        # at the edge of the 28-day view.
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=29)).isoformat()
+        fields = "id,score,audit_at"
+        recent, prior, baseline = await asyncio.gather(
+            run_spectate_profile_query(lambda: service.table("repository_score_history").select(fields)
+                .eq("folder_id", folder_key).gte("audit_at", cutoff).order("audit_at").order("id").execute(),
+                operation_name="score_history_recent"),
+            run_spectate_profile_query(lambda: service.table("repository_score_history").select(fields)
+                .eq("folder_id", folder_key).lt("audit_at", cutoff).order("audit_at", desc=True)
+                .order("id", desc=True).limit(1).execute(), operation_name="score_history_prior"),
+            run_spectate_profile_query(lambda: service.table("repository_score_history").select(fields)
+                .eq("folder_id", folder_key).is_("audit_at", "null").limit(1).execute(),
+                operation_name="score_history_baseline"),
+        )
+        points = (prior.data or []) + (recent.data or [])
+        undated = (baseline.data or [None])[0]
+        current_score = folder.get("evaluation_score") if folder.get("evaluation_score") is not None else folder.get("score")
+        if not points and not undated and folder.get("has_been_audited") is True and current_score is not None:
+            undated = {"id": "legacy-baseline", "score": min(98, max(0, int(current_score))), "audit_at": None}
+        return JSONResponse({"points": points, "baseline": undated}, headers={"Cache-Control": "private, no-store"})
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("repository_score_history.failed folder_id=%s", folder_key)
+        raise HTTPException(status_code=503, detail="Score history is unavailable.") from error
+
+
 @app.get("/api/spectate-profile/{username}")
 async def spectate_profile(
     username: str,
@@ -12775,8 +12844,6 @@ async def verify_asset(
         old_score: int | None = None
         project: Dict[str, Any] | None = None
         folder_id = ""
-        folder_previous_score = 0
-        folder_has_previous_audit = False
         supabase = None
 
         if project_id:
@@ -12804,43 +12871,7 @@ async def verify_asset(
                 )
 
             folder_id = str(project.get("folder_id") or "").strip()
-            if folder_id:
-                try:
-                    folder_response = await run_in_audit_thread(
-                        lambda: supabase.table("project_folders")
-                        .select("evaluation_score, has_been_audited")
-                        .eq("id", folder_id)
-                        .eq("user_id", project_user_id)
-                        .maybe_single()
-                        .execute()
-                    )
-                    folder_row = (
-                        folder_response.data
-                        if isinstance(folder_response.data, dict)
-                        else {}
-                    )
-                    raw_folder_score = folder_row.get("evaluation_score")
-                    folder_previous_score = coerce_audit_score(raw_folder_score)
-                    folder_has_previous_audit = bool(folder_row) and (
-                        bool(folder_row.get("has_been_audited"))
-                        or raw_folder_score is not None
-                    )
-                except Exception as folder_score_error:
-                    # A folder-score lookup cannot prevent the asset audit from
-                    # completing; persist will log separately if it also fails.
-                    logger.exception(
-                        "verify_asset.folder_previous_score_fetch_failed project_id=%s folder_id=%s error=%s",
-                        project_id,
-                        folder_id,
-                        folder_score_error,
-                    )
-
-            if folder_id:
-                # Folder state is authoritative for an asset that belongs to a workspace.
-                old_score = folder_previous_score
-                has_historical_audit = folder_has_previous_audit
-            else:
-                has_historical_audit = old_score is not None
+            has_historical_audit = old_score is not None
 
             if has_historical_audit:
                 old_score = coerce_audit_score(old_score)
@@ -13122,37 +13153,6 @@ SOURCE CONTENT:
                 project_payload = dict(updated_rows[0])
             else:
                 project_payload = {**project, **update_payload}
-
-            if folder_id:
-                db_payload = build_project_folder_audit_update_payload(
-                    {
-                        "evaluated_score": calculated_score,
-                        "delta_summary": delta_summary,
-                        "executive_summary": ai_summary,
-                        "pros": strengths,
-                        "cons": weaknesses,
-                        "recommendations": recommendations,
-                        "finding_impacts": finding_impacts,
-                    },
-                    summary=ai_summary,
-                )
-                try:
-                    await run_in_audit_thread(
-                        lambda: supabase.table("project_folders")
-                        .update(db_payload)
-                        .eq("id", folder_id)
-                        .eq("user_id", project_user_id)
-                        .execute()
-                    )
-                except Exception as folder_persist_error:
-                    logger.error(
-                        "verify_asset.folder_persist_failed project_id=%s folder_id=%s payload=%s error=%s",
-                        project_id,
-                        folder_id,
-                        db_payload,
-                        folder_persist_error,
-                        exc_info=True,
-                    )
 
             commit_sha = str(project.get("github_commit_sha") or "manual-audit").strip()
             try:

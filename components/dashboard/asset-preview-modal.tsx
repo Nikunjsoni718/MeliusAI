@@ -19,6 +19,7 @@ import {
   downloadFullAuditReport,
 } from '@/lib/download-audit-report';
 import { createSupabaseBrowserClient, hasSupabaseBrowserEnv } from '@/lib/supabase/client';
+import { ScoreTrajectory } from '@/components/dashboard/score-trajectory';
 
 const officeViewerExtensions = new Set(['ppt', 'pptx', 'xls', 'xlsx', 'doc', 'docx']);
 const imageExtensions = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif']);
@@ -1183,6 +1184,10 @@ export function AssetPreviewModal({
                   ) : null}
                 </div>
               )}
+
+              {isFolder && auditMode === 'proof' && liveProject?.id ? (
+                <ScoreTrajectory folderId={liveProject.id} revision={`${liveProject.updated_at ?? ''}:${score}:${isReAuditing}`} />
+              ) : null}
 
               {downloadFeedback ? (
                 <p className="m-0 text-right text-xs text-slate-400" role="status" aria-live="polite">
