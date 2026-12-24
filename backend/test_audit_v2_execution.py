@@ -1,0 +1,123 @@
+"""Exercise the actual V2 orchestration without unrelated document dependencies."""
+import ast
+import asyncio
+from pathlib import Path
+import unittest
+import logging
+import time
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+from backend import audit_engine_v2, audit_static_analyzer
+
+
+class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tree = ast.parse(Path("backend/main.py").read_text(encoding="utf-8"))
+        node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "run_repository_audit_v2")
+        captured = self.prompts = []
+
+        class Response:
+            def model_dump(self):
+                return {"executive_summary": "Review completed.", "strengths": [], "findings": [],
+                        "security_verified": False,
+                        "rubric": {key: 100 for key in ("security", "correctness", "architecture", "readiness")}}
+
+        async def provider(_schema, _system, prompt, **_kwargs):
+            captured.append(prompt)
+            return Response()
+
+        def views(pros, cons, directives, **_kwargs):
+            return {"pros": [x["text"] for x in pros], "weaknesses": [x["text"] for x in cons],
+                    "recommendations": [x["text"] for x in directives],
+                    "finding_impacts": {"pros": pros, "cons": cons, "recommendations": directives},
+                    "full_finding_impacts": {"pros": pros, "cons": cons, "recommendations": directives}}
+
+        namespace = {"Dict": Dict, "List": List, "Any": Any, "audit_engine_v2": audit_engine_v2,
+                     "audit_static_analyzer": audit_static_analyzer, "LLM_AUDIT_SEMAPHORE": asyncio.Semaphore(1),
+                     "RepositoryAuditResponseV2": object, "generate_gemini_structured_audit": provider,
+                     "build_audit_report_views": views, "is_non_production_test_path": lambda _: False}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "backend/main.py", "exec"), namespace)
+        self.run_v2 = namespace["run_repository_audit_v2"]
+
+    async def test_full_audit_uses_calibrated_static_findings_and_excludes_json(self):
+        result = await self.run_v2({"app.js": "eval(input)", "package.json": '{"sensitive":"json-only-data"}'},
+                                   paths=["app.js", "package.json"], coverage_gaps=[])
+        self.assertLessEqual(result["folder_score"], 68)
+        self.assertNotIn("json-only-data", self.prompts[0])
+        self.assertTrue(result["folder_audit"]["engine_version"])
+
+    async def test_incremental_does_not_send_unchanged_source_or_json(self):
+        await self.run_v2({"unchanged.js": "UNCHANGED_PRIVATE_SOURCE", "changed.js": "let x=1"},
+                          paths=["unchanged.js", "changed.js"], coverage_gaps=[],
+                          delta={"files": [{"filename": "changed.js", "patch": "+let x=1"},
+                                           {"filename": "data.json", "patch": "+JSON_FILE_SECRET"}]}, previous={})
+        self.assertNotIn("UNCHANGED_PRIVATE_SOURCE", self.prompts[0])
+        self.assertNotIn("JSON_FILE_SECRET", self.prompts[0])
+        self.assertIn("+let x=1", self.prompts[0])
+
+    async def test_same_head_old_version_runs_once_then_uses_cache(self):
+        tree = ast.parse(Path("backend/main.py").read_text(encoding="utf-8"))
+        node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "_run_repository_verification")
+        head = "a" * 40
+        state = {"repository": "owner/repo", "branch": "main", "last_verified_commit_sha": head,
+                 "previous_verified_report": {"score": 80, "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
+        calls = []
+
+        class Query:
+            def __init__(self, name): self.name = name
+            def select(self, *_): return self
+            def eq(self, *_): return self
+            def maybe_single(self): return self
+            def execute(self): return SimpleNamespace(data={"id": "folder"} if self.name == "project_folders" else [])
+
+        class Reader:
+            def __init__(self, *_): pass
+            async def commit(self, *_): return {"sha": head}
+
+        class HTTP:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *_): pass
+
+        async def get_state(*_): return state
+        async def snapshot(*_): return {"files": {"app.js": "let x = 1"}, "paths": ["app.js"], "coverage_gaps": []}
+        async def save(*_, **kwargs):
+            self.assertEqual(kwargs["audit_kind"], "baseline")
+            return {"id": "diff", "files": [], "total_insertions": 0, "total_deletions": 0}
+        async def finalize(_service, _state, _id, report):
+            state["previous_verified_report"] = report
+            return report
+        async def v2(_files, **kwargs):
+            calls.append(kwargs)
+            return {"folder_audit": {"evaluated_score": 75, "engine_version": audit_engine_v2.ENGINE_VERSION}}
+        async def async_value(value): return value
+        async def run_thread(fn): return fn()
+        async def no_op(*_, **__): return []
+        diffs = SimpleNamespace(get_repository_state=get_state, GitHubReader=Reader, validate_sha=lambda sha: sha,
+                                load_analysis_snapshot=snapshot, CumulativeDiff=lambda *x: x,
+                                save_workspace_diff=save, finalize_verified_audit=finalize, DiffServiceError=RuntimeError)
+        namespace = {"AuditRequest": object, "Request": object, "audit_engine_v2": audit_engine_v2,
+                     "time": time, "asyncio": asyncio, "PROJECT_AUDIT_SEMAPHORE": asyncio.Semaphore(1),
+                     "AUDIT_QUEUE_TIMEOUT_SECONDS": 5, "get_request_supabase_client": lambda _: SimpleNamespace(table=Query),
+                     "_tracking_service_client": lambda: object(), "run_in_audit_thread": run_thread,
+                     "_response_rows": lambda response: response.data, "has_structured_finding_impacts": lambda _: True,
+                     "github_diffs": diffs, "httpx": SimpleNamespace(AsyncClient=HTTP),
+                     "get_request_github_access_token": lambda _: async_value("token"),
+                     "is_trackable_github_asset": lambda _: True, "run_repository_audit_v2": v2,
+                     "build_verified_repository_report": lambda report: {"score": 75, "delta_summary": "done", "engine_version": report["engine_version"]},
+                     "_repository_audit_response": lambda report, **kwargs: {"report": report, **kwargs},
+                     "_record_completed_repository_audit_notification": no_op, "persist_folder_audit_snapshots": no_op,
+                     "logger": logging.getLogger("audit-v2-test"), "HTTPException": RuntimeError}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "backend/main.py", "exec"), namespace)
+        run = namespace["_run_repository_verification"]
+        payload = SimpleNamespace(folder_id="folder", user_id="owner")
+        first = await run(payload, object(), "owner")
+        second = await run(payload, object(), "owner")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["delta"]["files"], [])
+        self.assertFalse(first["no_changes"])
+        self.assertTrue(second["no_changes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

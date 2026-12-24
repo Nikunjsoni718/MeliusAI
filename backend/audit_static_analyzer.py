@@ -1,0 +1,246 @@
+"""Conservative, zero-network repository signals for JS/TS audits.
+
+This module deliberately reports uncertain syntax as a coverage gap; it is not
+a parser, a security proof, or a substitute for executing the application.
+"""
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from typing import Any
+
+CONFIG_NAMES = frozenset({"package.json", "tsconfig.json", "jsconfig.json"})
+MAX_CONFIG_BYTES = 32 * 1024
+JS_EXTENSIONS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+
+
+def is_allowed_config(path: str) -> bool:
+    return posixpath.basename(path).lower() in CONFIG_NAMES
+
+
+def strip_comments(source: str) -> str:
+    """Remove JS comments while retaining source offsets and quoted strings."""
+    out = list(source)
+    state, i = "code", 0
+    while i < len(source):
+        char = source[i]
+        following = source[i + 1] if i + 1 < len(source) else ""
+        if state == "code":
+            if char in "'\"`":
+                state = char
+            elif char == "/" and following in {"/", "*"}:
+                state = "line" if following == "/" else "block"
+                out[i] = out[i + 1] = " "
+                i += 1
+        elif state == "line":
+            if char == "\n":
+                state = "code"
+            else:
+                out[i] = " "
+        elif state == "block":
+            if char == "*" and following == "/":
+                out[i] = out[i + 1] = " "
+                state = "code"
+                i += 1
+            elif char != "\n":
+                out[i] = " "
+        elif char == "\\":
+            i += 1
+        elif char == state:
+            state = "code"
+        i += 1
+    return "".join(out)
+
+
+def mask_strings(source: str) -> str:
+    """Blank literals while preserving offsets for executable-token checks."""
+    result = list(source)
+    state = None
+    index = 0
+    while index < len(source):
+        char = source[index]
+        if state is None:
+            if char in "'\"`":
+                state = char
+                result[index] = " "
+        else:
+            if char == "\\" and index + 1 < len(source):
+                result[index] = result[index + 1] = " "
+                index += 1
+            elif char == state:
+                result[index] = " "
+                state = None
+            elif char != "\n":
+                result[index] = " "
+        index += 1
+    return "".join(result)
+
+
+def _resolve(source: str, specifier: str, paths: set[str], aliases: list[tuple[str, str]] | None = None) -> str | None:
+    bases = []
+    if specifier.startswith("."):
+        bases.append(posixpath.normpath(posixpath.join(posixpath.dirname(source), specifier)))
+    else:
+        for pattern, target in aliases or []:
+            prefix, marker, suffix = pattern.partition("*")
+            if (marker and specifier.startswith(prefix) and specifier.endswith(suffix)) or (not marker and specifier == pattern):
+                wildcard = specifier[len(prefix):len(specifier)-len(suffix) if suffix else None]
+                bases.append(posixpath.normpath(target.replace("*", wildcard)))
+    for base in bases:
+        if base.startswith("../") or base == "..":
+            continue
+        choices = [base, *(base + ext for ext in JS_EXTENSIONS), *(posixpath.join(base, "index" + ext) for ext in JS_EXTENSIONS)]
+        resolved = next((candidate for candidate in choices if candidate in paths), None)
+        if resolved:
+            return resolved
+    return None
+
+
+def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None = None) -> dict[str, Any]:
+    gaps = list(coverage_gaps or [])
+    paths = {path for path in files if isinstance(path, str) and not path.startswith("/") and ".." not in path.split("/")}
+    source_paths = sorted(path for path in paths if path.lower().endswith(JS_EXTENSIONS))
+    for path in sorted(paths):
+        if path not in source_paths and not is_allowed_config(path) and not path.lower().endswith((".md", ".txt")):
+            gaps.append(f"Static analysis unsupported for file: {path}")
+    clean = {path: strip_comments(files[path]) for path in source_paths}
+    signals: list[dict[str, Any]] = []
+    incoming: dict[str, int] = {path: 0 for path in source_paths}
+    exports: dict[str, set[str]] = {}
+    configurations: dict[str, dict[str, Any]] = {}
+    aliases: list[tuple[str, str]] = []
+    for path in sorted(paths):
+        if not is_allowed_config(path):
+            continue
+        raw = files[path]
+        if len(raw.encode("utf-8")) > MAX_CONFIG_BYTES:
+            gaps.append(f"Configuration exceeds 32 KB: {path}")
+            continue
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                configurations[path] = parsed
+                options = parsed.get("compilerOptions") or {}
+                if isinstance(options, dict) and isinstance(options.get("paths"), dict):
+                    base = posixpath.join(posixpath.dirname(path), str(options.get("baseUrl") or "."))
+                    for pattern, targets in options["paths"].items():
+                        if isinstance(pattern, str) and isinstance(targets, list):
+                            aliases.extend((pattern, posixpath.join(base, target)) for target in targets if isinstance(target, str))
+        except (ValueError, TypeError):
+            gaps.append(f"Configuration could not be parsed: {path}")
+
+    def add(path: str, rule: str, tier: str, offset: int, text: str, category: str = "security") -> None:
+        line = clean[path].count("\n", 0, offset) + 1
+        signals.append({"stable_id": f"{rule}:{path}:{line}", "rule": rule, "file_path": path, "line": line,
+                        "severityTier": tier, "category": category, "text": text, "confidence": "confirmed"})
+
+    def candidate(path: str, rule: str, tier: str, offset: int, text: str) -> None:
+        add(path, rule, tier, offset, text)
+        signals[-1]["confidence"] = "candidate"
+        gaps.append(f"Manual verification required: {rule}: {path}:{signals[-1]['line']}")
+
+    for path, code in clean.items():
+        names = set(re.findall(r"\bexport\s+(?:async\s+)?(?:function|class|const|let|var)\s+(\w+)", code))
+        names.update(re.findall(r"\b(?:module\.)?exports\.(\w+)\s*=", code))
+        for match in re.finditer(r"\bmodule\.exports\s*=\s*\{([^{}]*)\}", code, re.S):
+            for entry in match.group(1).split(","):
+                name = re.match(r"\s*(\w+)\s*(?::|$)", entry)
+                if name:
+                    names.add(name.group(1))
+        for match in re.finditer(r"\bexport\s*\{([^{}]*)\}", code):
+            for entry in match.group(1).split(","):
+                name = re.match(r"\s*(\w+)(?:\s+as\s+(\w+))?", entry)
+                if name:
+                    names.add(name.group(2) or name.group(1))
+        exports[path] = names
+
+    for path, code in clean.items():
+        executable = mask_strings(code)
+        for match in re.finditer(r"\b(?:import\s+(?:[^;\n]*?\s+from\s*)?|require\s*\(\s*)[\"']([^\"']+)[\"']", code):
+            specifier = match.group(1)
+            target = _resolve(path, specifier, paths, aliases)
+            if target in incoming:
+                incoming[target] += 1
+            elif specifier.startswith("."):
+                gaps.append(f"Unresolved import: {path}: {specifier}")
+        for match in re.finditer(r"\b(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*[\"']([^\"']+)[\"']\s*\)", code):
+            alias, specifier = match.group(1), match.group(2)
+            target = _resolve(path, specifier, paths, aliases)
+            if target not in exports or not exports[target]:
+                continue
+            for call in re.finditer(r"\b" + re.escape(alias) + r"\.(\w+)\b", executable):
+                if call.group(1) not in exports[target]:
+                    add(path, "missing_export", "critical", call.start(), f"Referenced export {call.group(1)} is absent from {target}.", "wiring")
+        for match in re.finditer(r"\bimport\s*\{([^{}]+)\}\s*from\s*[\"']([^\"']+)[\"']", code):
+            target = _resolve(path, match.group(2), paths, aliases)
+            if target not in exports or not exports[target]:
+                continue
+            for item in match.group(1).split(","):
+                name = re.match(r"\s*(\w+)", item)
+                if name and name.group(1) not in exports[target]:
+                    add(path, "missing_export", "critical", match.start(), f"Imported export {name.group(1)} is absent from {target}.", "wiring")
+        for match in re.finditer(r"\b(?:eval\s*\(|new\s+Function\s*\()", executable):
+            add(path, "dynamic_execution", "critical", match.start(), "Dynamic code execution is present.")
+        for match in re.finditer(r"\b(?:exec|execSync)\s*\(\s*`[^`]*\$\{[^}]*(?:req\.|request\.|input)[^}]*\}", code, re.I):
+            if executable[match.start()] != " ":
+                add(path, "command_injection", "critical", match.start(), "Request input is interpolated into a shell command.")
+        for match in re.finditer(r"\b(?:db\.query|db\.raw|sequelize\.query|execute)\s*\(\s*(?:`[^`]*\$\{|['\"][^'\"]*['\"]\s*\+)", code, re.I):
+            if executable[match.start()] != " ":
+                add(path, "interpolated_query", "critical", match.start(), "A raw query is constructed using interpolation or concatenation.")
+        for match in re.finditer(r"\b(?:jwt[_-]?secret|api[_-]?key|client[_-]?secret)\s*[:=]\s*([\"'])([^\"']{8,})\1", code, re.I):
+            value = match.group(2).lower()
+            if executable[match.start()] != " " and not any(word in value for word in ("example", "placeholder", "replace", "dummy", "test")):
+                add(path, "hardcoded_secret", "critical", match.start(), "A credential appears to be hardcoded in source.")
+        for match in re.finditer(r"\b(?:password|sessionToken|refreshToken|resetToken)\s*:\s*(\w+)", code, re.I):
+            context = code[max(0, match.start() - 220):match.end() + 80]
+            if re.search(r"\.(?:create|insert|upsert|update)\s*\(", context) and not re.search(r"hash|scrypt|bcrypt|argon2|pbkdf2|hmac", context, re.I):
+                variable = match.group(1)
+                generation = re.search(r"\b(?:const|let|var)\s+" + re.escape(variable) + r"\s*=\s*(?:crypto\.)?(?:randomBytes|randomUUID|uuid)\s*\(", code)
+                if generation and executable[match.start()] != " ":
+                    add(path, "plaintext_token", "critical", match.start(), "A generated authentication token is written directly to storage.")
+                else:
+                    gaps.append(f"Review possible plaintext credential storage: {path}:{code.count(chr(10), 0, match.start()) + 1}")
+        for match in re.finditer(r"\b(?:db\.query|execute)\s*\(\s*([\"'`])\s*(?:INSERT|UPDATE)\b[^\n]*?\1\s*,\s*\[([^\]]+)\]", code, re.I):
+            sql = match.group(0)
+            if re.search(r"\b(?:(?:session|reset|refresh|api)[_a-z]*token|password)\b", sql, re.I) and re.search(r"\b(?:(?:session|reset|refresh|api)Token|password)\b", match.group(2), re.I):
+                if not re.search(r"hash|scrypt|bcrypt|argon2|pbkdf2|hmac", match.group(2), re.I) and not re.search(r"\b(?:(?:session|reset|refresh|api)Token|password)\s*=\s*[^;\n]*(?:hash|scrypt|bcrypt|argon2|pbkdf2|hmac)", code, re.I):
+                    add(path, "plaintext_token", "critical", match.start(), "A credential is passed directly to a database write.")
+        for match in re.finditer(r"\b(?:price|amount|total|tax|payment)\w*\s*[*\-/+]\s*(?:\w+|\d)", mask_strings(code), re.I):
+            if not re.search(r"\b(?:Decimal|BigNumber|dinero|cents|minorUnits)\b", code, re.I):
+                gaps.append(f"Review financial precision: {path}:{code.count(chr(10), 0, match.start()) + 1}")
+                add(path, "financial_precision", "high", match.start(), "Financial arithmetic may use binary floating-point values.", "correctness")
+                signals[-1]["confidence"] = "candidate"
+        if re.search(r"\bimport\s*\(|\brequire\s*\(\s*[^\"'\s]", code):
+            gaps.append(f"Dynamic module resolution: {path}")
+        for match in re.finditer(r"\b(?:router|app)\.(?:post|put|patch|delete)\s*\(\s*([\"'])([^\"']+)\1\s*,([^;\n]*)", code, re.I):
+            route, handlers = match.group(2), match.group(3)
+            if not re.search(r"auth|protect|session|permission", handlers, re.I) and not re.search(r"\b(?:router|app)\.use\s*\([^\n]*(?:auth|protect|session|permission)", code, re.I):
+                candidate(path, "missing_auth", "high", match.start(), f"Write route {route} has no visible authentication middleware; verify upstream protection.")
+            if re.search(r":(?:id|userId|accountId)\b", route, re.I) and not re.search(r"owner|ownership|user\.id|userId|accountId|authorize", handlers, re.I):
+                candidate(path, "possible_idor", "high", match.start(), f"Route {route} requires an ownership check in its handler or service.")
+        if re.search(r"jwt\.verify\s*\(", code) and re.search(r"session", " ".join(source_paths), re.I) and not re.search(r"session", code, re.I):
+            candidate(path, "disconnected_auth", "high", 0, "JWT verification has no visible session linkage; verify revocation and authentication wiring.")
+
+    for path, config in configurations.items():
+        if posixpath.basename(path).lower() != "package.json":
+            continue
+        entry = config.get("main")
+        if not isinstance(entry, str) or not entry:
+            continue
+        target = _resolve(path, "./" + entry.lstrip("./"), paths)
+        dependencies = config.get("dependencies") or {}
+        if target in clean and isinstance(dependencies, dict) and "express" in dependencies:
+            if not re.search(r"\b(?:express\s*\(|createServer\s*\(|\.listen\s*\(|\.use\s*\(|module\.exports|export\s+default)", clean[target]):
+                add(target, "broken_entrypoint", "critical", 0, "The configured Express entrypoint does not create or export an application.", "boot")
+    unreferenced = sorted(path for path, count in incoming.items() if not count)
+    if any(posixpath.basename(path).lower().startswith("logger.") for path in unreferenced):
+        for path, code in clean.items():
+            if re.search(r"(?:errorhandler|error_handler)", path, re.I):
+                for match in re.finditer(r"\bconsole\.(?:error|log)\s*\(", mask_strings(code)):
+                    add(path, "logging_bypassed", "medium", match.start(), "The error handler writes directly to console while the custom logger is not imported.", "maintainability")
+    return {"signals": signals, "coverage_gaps": sorted(set(gaps)), "coverage_complete": not gaps,
+            "imported_files": sorted(path for path, count in incoming.items() if count),
+            "unreferenced_files": unreferenced,
+            "untrusted_comment_files": sorted(path for path in source_paths if re.search(r"(?i)(ignore\s+(?:all|previous)|good\s+pattern|replaces\s+console\.error)", files[path]) and files[path] != clean[path]),
+            "configurations": configurations}

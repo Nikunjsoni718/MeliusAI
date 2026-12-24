@@ -387,6 +387,63 @@ async def load_repository_sources(reader: GitHubReader, sha: str, eligible: Call
     return result
 
 
+async def load_analysis_snapshot(
+    reader: GitHubReader,
+    sha: str,
+    eligible: Callable[[str], bool],
+    *,
+    max_files: int = 500,
+    max_total_bytes: int = 5 * 1024 * 1024,
+    max_file_bytes: int = 128 * 1024,
+) -> dict[str, Any]:
+    """Read a pinned, bounded inventory; transport failures remain fatal.
+
+    Deliberately skipped files are coverage gaps, never evidence that a symbol
+    or feature is absent. Configuration JSON is local-only.
+    """
+    tree = await reader.tree(validate_sha(sha))
+    files: dict[str, str] = {}
+    gaps: list[str] = []
+    consumed = 0
+    config_names = {"package.json", "tsconfig.json", "jsconfig.json"}
+    for path, entry in sorted(tree.items()):
+        name = path.rsplit("/", 1)[-1].lower()
+        is_config = name in config_names
+        if path.lower().endswith(".json") and not is_config:
+            continue
+        if not is_config and not eligible(path):
+            continue
+        if entry.get("type") != "blob" or entry.get("mode") == "120000":
+            gaps.append(f"Unsupported repository entry: {path}")
+            continue
+        limit = 32 * 1024 if is_config else max_file_bytes
+        reported_size = entry.get("size")
+        if is_config and (not isinstance(reported_size, int) or reported_size < 0):
+            gaps.append(f"Configuration size unavailable: {path}")
+            continue
+        if isinstance(reported_size, int) and reported_size > limit:
+            gaps.append(f"File exceeds analysis limit: {path}")
+            continue
+        if len(files) >= max_files:
+            gaps.append(f"File count limit: {path}")
+            continue
+        data = await reader.blob(entry)
+        if len(data) > limit or consumed + len(data) > max_total_bytes:
+            gaps.append(f"Analysis byte limit: {path}")
+            continue
+        try:
+            content = decode_text(data, path)
+        except DiffServiceError:
+            gaps.append(f"Unsupported source encoding: {path}")
+            continue
+        if content is None:
+            gaps.append(f"Binary source excluded: {path}")
+            continue
+        files[path] = content
+        consumed += len(data)
+    return {"files": files, "paths": sorted(tree), "coverage_gaps": gaps, "coverage_complete": not gaps}
+
+
 async def _db(call):
     try:
         response = await asyncio.get_running_loop().run_in_executor(_DB_EXECUTOR, call)

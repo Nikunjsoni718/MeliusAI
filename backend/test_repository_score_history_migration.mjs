@@ -69,6 +69,13 @@ try {
   await db.query("insert into workspace_diffs(id,repository_state_id,baseline_version,base_sha,head_sha,audit_kind,total_insertions,total_deletions,files) values($1,$2,1,$3,$4,'incremental',0,0,'[]')", [emptyDiff, state, head, 'c'.repeat(40)]);
   await db.query('select public.finalize_verified_audit($1,$2,1,$3)', [emptyDiff, uid, report]);
   assert.equal((await db.query('select count(*)::int as n from repository_score_history where event_key=$1', [`diff:${emptyDiff}`])).rows[0].n, 0, 'empty incremental changes do not create audit points');
+  const refresh = '00000000-0000-0000-0000-000000000012';
+  await db.query("insert into workspace_diffs(id,repository_state_id,baseline_version,base_sha,head_sha,audit_kind,total_insertions,total_deletions,files) values($1,$2,2,$3,$3,'baseline',0,0,'[]')", [refresh, state, 'c'.repeat(40)]);
+  const v2Report = { ...report, score: 75, engine_version: 'repository-audit-v2' };
+  await db.query('select public.finalize_verified_audit($1,$2,2,$3)', [refresh, uid, v2Report]);
+  await db.query('select public.finalize_verified_audit($1,$2,2,$3)', [refresh, uid, v2Report]);
+  assert.equal((await db.query('select count(*)::int as n from repository_score_history where event_key=$1', [`diff:${refresh}`])).rows[0].n, 1, 'same-head engine refresh records one event');
+  assert.equal((await db.query('select previous_verified_report from workspace_repository_states where id=$1', [state])).rows[0].previous_verified_report.engine_version, 'repository-audit-v2');
   await db.exec(`set role authenticated; set request.jwt.claim.sub = '${stranger}';`);
   assert.equal((await db.query('select count(*)::int as n from repository_score_history')).rows[0].n, 0, 'RLS hides other users history');
   console.log('Repository score history migration checks passed');
