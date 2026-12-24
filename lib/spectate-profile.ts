@@ -136,3 +136,36 @@ export async function fetchSpectateProfileResponse(
 
   return fetch(endpoint, requestInit);
 }
+
+/** Retry temporary upstream and newly authenticated profile-read failures. */
+export async function fetchSpectateProfileWithRetry(
+  targetUsername: string,
+  options: SpectateProfileFetchOptions = {}
+) {
+  const delays = [300, 700];
+  for (let attempt = 0; ; attempt += 1) {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) controller.abort();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const response = await fetchSpectateProfileResponse(targetUsername, {
+        ...options,
+        // Re-read the session after a failure so a rotated token can be used.
+        accessToken: attempt === 0 ? options.accessToken : undefined,
+        signal: controller.signal,
+      });
+      const retryable = response.status === 401 || response.status === 408 ||
+        response.status === 429 || response.status >= 500 ||
+        (response.status === 404 && Boolean(options.accessToken));
+      if (!retryable || attempt >= delays.length) return response;
+    } catch (error) {
+      if (options.signal?.aborted || attempt >= delays.length) throw error;
+    } finally {
+      clearTimeout(timeout);
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+    await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+  }
+}

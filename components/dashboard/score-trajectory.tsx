@@ -10,7 +10,12 @@ type History = { points: Point[]; baseline: Baseline | null };
 type Period = 1 | 7 | 28;
 const DAY = 24 * 60 * 60 * 1000;
 
-export function ScoreTrajectory({ folderId, revision }: { folderId: string; revision: string }) {
+export function ScoreTrajectory({ folderId, revision, isOwner, onViewFindings }: {
+  folderId: string;
+  revision: string;
+  isOwner: boolean;
+  onViewFindings?: () => void;
+}) {
   const [period, setPeriod] = useState<Period>(28);
   const [history, setHistory] = useState<History | null>(null);
   const [error, setError] = useState(false);
@@ -108,8 +113,22 @@ export function ScoreTrajectory({ folderId, revision }: { folderId: string; revi
                 {selectedPoint && <div className="mt-2 inline-block rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200" role="status"><strong className="text-cyan-300">{selectedPoint.score}/100</strong> · {new Date(selectedPoint.audit_at).toLocaleString()}{previous ? ` · ${selectedPoint.score - previous.score > 0 ? '+' : ''}${selectedPoint.score - previous.score} pts` : ''}</div>}
               </div>
             ) : null}
-            {chart.visible.length === 0 && chart.prior ? <p className="mt-3 text-xs text-slate-400">No new audits in this period · Holding at {chart.prior.score}/100</p> : chart.visible.length === 1 && !chart.prior ? <p className="mt-3 text-xs text-slate-400">Fix a finding and re-audit to plot your score trajectory.</p> : !chart.visible.length && !chart.prior ? <p className="mt-6 text-sm text-slate-400">No dated repository audits in this period.</p> : null}
+            {chart.visible.length === 0 && chart.prior ? <p className="mt-3 text-xs text-slate-400">No new audits in this period · Holding at {chart.prior.score}/100</p> : !chart.visible.length && !chart.prior ? <p className="mt-6 text-sm text-slate-400">No dated repository audits in this period.</p> : null}
             {history.baseline && <p className="mt-3 text-xs text-slate-500">Undated baseline: {history.baseline.score}/100</p>}
+            {isOwner ? (
+              chart.visible.length === 1 && !chart.prior && !history.baseline ? (
+                <p className="mt-3 text-xs leading-5 text-slate-400">
+                  One audit is just your baseline. Improve your project a bit more and <span className="text-cyan-300">re-audit</span> to watch your <span className="text-cyan-300">score trajectory</span> climb.
+                  {onViewFindings ? <button type="button" onClick={onViewFindings} className="ml-1 font-medium text-cyan-300 transition hover:text-cyan-200">View Findings →</button> : null}
+                </p>
+              ) : chart.visible.length === 0 && chart.prior && period !== 28 ? (
+                <p className="mt-3 text-xs leading-5 text-slate-400">No new audits in this window yet—ship a quick fix and <span className="text-cyan-300">re-audit</span> to push your score higher.</p>
+              ) : chart.visible.length >= 2 ? (
+                <p className="mt-3 text-xs leading-5 text-slate-400">Every fix compounds—resolve one more Finding and <span className="text-cyan-300">re-audit</span> to set a new peak.</p>
+              ) : null
+            ) : chart.visible.length > 0 || chart.prior || history.baseline ? (
+              <p className="mt-3 text-xs leading-5 text-slate-400">Verified engineering score progression across audited commits.</p>
+            ) : null}
           </>
         )}
     </section>

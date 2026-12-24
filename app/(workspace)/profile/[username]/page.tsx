@@ -1,4 +1,5 @@
 import { notFound } from 'next/navigation';
+import { cookies } from 'next/headers';
 
 import { ProfileDashboard } from '@/components/dashboard/profile-dashboard';
 import { WorkspaceDataHydration } from '@/components/providers/workspace-data-hydration';
@@ -23,22 +24,21 @@ export default async function ProfilePage({ params }: { params: Promise<{ userna
     ? await loadServerSpectatorProfile(username, bootstrap.accessToken)
     : { kind: 'not-found' as const };
 
-  if (result.kind === 'not-found') notFound();
-  if (result.kind === 'unavailable') {
-    return (
-      <main className="flex min-h-full items-center justify-center px-6 py-16 text-center text-slate-100">
-        <div className="max-w-md rounded-2xl border border-slate-800 bg-slate-950/70 p-8 shadow-2xl">
-          <h1 className="text-xl font-semibold">Profile temporarily unavailable</h1>
-          <p className="mt-3 text-sm leading-6 text-slate-400">
-            This public profile could not be loaded right now. Please refresh and try again.
-          </p>
-        </div>
-      </main>
+  // A missing or unavailable response can be caused by an unhydrated OAuth
+  // session or a transient upstream failure. Let the client resolve auth and
+  // retry instead of rendering an unrecoverable server-only fallback.
+  if (!username) notFound();
+  if (result.kind === 'not-found' && !bootstrap.viewer.user) {
+    const authCookiePresent = (await cookies()).getAll().some(({ name, value }) =>
+      name.startsWith('sb-') && name.includes('-auth-token') && Boolean(value)
     );
+    // Preserve the normal public 404 for requests with no Supabase session to
+    // hydrate. A request carrying an auth cookie gets the client recovery path.
+    if (!authCookiePresent) notFound();
   }
 
   const viewerId = bootstrap.viewer.user?.id ?? null;
-  const initialPayload = result.payload;
+  const initialPayload = result.kind === 'success' ? result.payload : null;
 
   return (
     <WorkspaceDataHydration

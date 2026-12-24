@@ -38,7 +38,7 @@ import { clearPersistedAuthState } from '@/lib/auth-session-routing';
 import { isGitHubReconnectErrorCode } from '@/lib/github-error-codes';
 import { GITHUB_OAUTH_SCOPES, getGitHubOAuthCallbackUrl } from '@/lib/github-oauth';
 import {
-  fetchSpectateProfileResponse,
+  fetchSpectateProfileWithRetry,
   getSpectateProfileErrorMessage,
   PROFILE_SPECTATOR_BASE_URL,
 } from '@/lib/spectate-profile';
@@ -2660,11 +2660,15 @@ export function ProfileDashboard({
   const isOrganizationWorkspace = variant === 'organization';
   const {
     authEnabled,
+    authStateRevision,
     hasAccessToken,
     loading,
     profile,
     setProfile,
     session,
+    sessionHydrated,
+    sessionHydrationError,
+    retrySessionHydration,
     supabase,
     user,
   } = useViewerProfile();
@@ -3026,42 +3030,34 @@ export function ProfileDashboard({
     setIsGitHubConnectionHydrated(false);
 
     const loadPersistedGitHubConnection = async () => {
-      try {
-        const response = await fetch('/api/github/connection', {
-          cache: 'no-store',
-          credentials: 'include',
-        });
-        const payload = (await response.json().catch(() => null)) as {
-          connected?: unknown;
-        } | null;
-
-        if (!isActive) {
-          return;
-        }
-
-        const connected = response.ok && payload?.connected === true;
-        setHasPersistedGitHubConnection(connected);
-        setIsGitHubConnectionExpired(false);
-        if (connected) {
-          setIsLinkingGitHub(false);
-        }
-      } catch (error) {
-        // React Strict Mode and OAuth navigation can tear down a render while
-        // this no-store request is still in flight. Let it finish rather than
-        // canceling the shared connection-status request; ignore any abort
-        // reported by the browser without changing the connected state.
-        if (
-          !isActive ||
-          (error instanceof DOMException && error.name === 'AbortError')
-        ) {
-          return;
-        }
-        console.warn('Unable to hydrate GitHub connection status:', error);
-        setHasPersistedGitHubConnection(false);
-      } finally {
-        if (isActive) {
+      // The OAuth callback stores provider credentials after the response.
+      // Poll briefly in that case without delaying the profile itself.
+      const retryDelays = session?.provider_token ? [500, 1000, 2000, 4000, 6000] : [];
+      for (let attempt = 0; isActive; attempt += 1) {
+        try {
+          const response = await fetch('/api/github/connection', {
+            cache: 'no-store',
+            credentials: 'include',
+          });
+          const payload = (await response.json().catch(() => null)) as { connected?: unknown } | null;
+          if (!isActive) return;
+          if (!response.ok) console.warn('Unable to hydrate GitHub connection status:', response.status);
+          const connected = response.ok && payload?.connected === true;
+          setHasPersistedGitHubConnection(connected);
+          setIsGitHubConnectionExpired(false);
+          setIsGitHubConnectionHydrated(true);
+          if (connected) {
+            setIsLinkingGitHub(false);
+            return;
+          }
+        } catch (error) {
+          if (!isActive || (error instanceof DOMException && error.name === 'AbortError')) return;
+          console.warn('Unable to hydrate GitHub connection status:', error);
+          setHasPersistedGitHubConnection(false);
           setIsGitHubConnectionHydrated(true);
         }
+        if (attempt >= retryDelays.length) return;
+        await new Promise((resolve) => window.setTimeout(resolve, retryDelays[attempt]));
       }
     };
 
@@ -3070,7 +3066,7 @@ export function ProfileDashboard({
     return () => {
       isActive = false;
     };
-  }, [loading, user?.id]);
+  }, [loading, session?.provider_token, user?.id]);
 
   useEffect(() => {
     // A previously connected account has no GitHub-link action to complete.
@@ -3332,25 +3328,35 @@ export function ProfileDashboard({
     data: spectatorProfilePayload,
     error: spectatorProfileError,
     isLoading: spectatorProfileLoading,
+    isValidating: spectatorProfileValidating,
     mutate: mutateSpectatorProfile,
   } = useSWR<NormalizedSpectateProfileResponse, Error>(
-    targetUsername ? workspaceCacheKeys.spectatorProfile(targetUsername, user?.id ?? null) : null,
+    targetUsername && sessionHydrated ? workspaceCacheKeys.spectatorProfile(targetUsername, user?.id ?? null) : null,
     async () => {
       if (!targetUsername) throw new Error('A profile username is required.');
-      const response = await fetchSpectateProfileResponse(targetUsername, {
+      const response = await fetchSpectateProfileWithRetry(targetUsername, {
         accessToken: session?.access_token ?? null,
+        supabase,
       });
       const payload = (await response.json().catch(() => null)) as NormalizedSpectateProfileResponse | null;
       if (!response.ok || !payload) {
-        throw new Error(getSpectateProfileErrorMessage(payload, 'Unable to load this public profile.'));
+        const error = new Error(getSpectateProfileErrorMessage(payload, 'Unable to load this public profile.')) as Error & { status?: number };
+        error.status = response.status;
+        throw error;
       }
       return payload;
     },
     {
-      revalidateIfStale: !hasInitialSpectatorProfile,
-      revalidateOnMount: !hasInitialSpectatorProfile,
+      revalidateOnMount: true,
+      shouldRetryOnError: false,
     }
   );
+
+  useEffect(() => {
+    if (sessionHydrated && authStateRevision > 0 && targetUsername) {
+      void mutateSpectatorProfile().catch(() => {});
+    }
+  }, [authStateRevision, sessionHydrated, targetUsername, mutateSpectatorProfile]);
 
   useEffect(() => {
     if (!targetUsername) {
@@ -4026,7 +4032,7 @@ export function ProfileDashboard({
       return;
     }
 
-    if (spectatorProfileError) {
+    if (spectatorProfileError && !spectatorProfilePayload) {
       console.error('Error running security guard verification:', spectatorProfileError);
       setBackendIsOwner(false);
       setBackendOwnerContext(null);
@@ -6862,6 +6868,32 @@ export function ProfileDashboard({
         </label>
       );
     });
+
+  if (targetUsername && profileData && hydratedProfileKeyRef.current !== activeProfileHydrationKey) {
+    return <DashboardSkeleton />;
+  }
+
+  if (targetUsername && !profileData && (!sessionHydrated || !spectatorProfilePayload)) {
+    if ((!sessionHydrated && !sessionHydrationError) || spectatorProfileLoading || spectatorProfileValidating || (!spectatorProfileError && !sessionHydrationError)) {
+      return <DashboardSkeleton />;
+    }
+
+    const notFound = (spectatorProfileError as (Error & { status?: number }) | undefined)?.status === 404;
+    return (
+      <main className="flex min-h-full items-center justify-center px-6 py-16 text-center text-slate-100">
+        <div className="max-w-md rounded-2xl border border-slate-800 bg-slate-950/70 p-8 shadow-2xl" role="alert">
+          <h1 className="text-xl font-semibold">{notFound ? 'Profile not found' : 'Profile temporarily unavailable'}</h1>
+          <p className="mt-3 text-sm leading-6 text-slate-400">
+            {notFound ? 'This profile could not be found.' : 'This profile could not be loaded right now. Please try again.'}
+          </p>
+          <Button type="button" variant="outline" className="mt-5" onClick={() => {
+            if (!sessionHydrated) retrySessionHydration();
+            else void mutateSpectatorProfile().catch(() => {});
+          }}>Retry</Button>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <div className="relative flex h-screen w-full flex-col overflow-hidden bg-slate-950 text-white md:flex-row">

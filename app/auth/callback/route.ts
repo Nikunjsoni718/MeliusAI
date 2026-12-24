@@ -343,49 +343,52 @@ export async function GET(request: NextRequest) {
     const githubIdentity = getGitHubIdentityDetails(user);
     if (isGitHubOAuthCallback) {
       if (!providerToken || !providerRefreshToken) {
-        console.error('GitHub OAuth callback completed without refreshable provider credentials.', {
+        console.warn('GitHub OAuth callback completed without refreshable provider credentials.', {
           userId: user.id,
           receivedAccessToken: Boolean(providerToken),
           receivedRefreshToken: Boolean(providerRefreshToken),
         });
-        throw new Error('GitHub OAuth did not return refreshable credentials. Please reconnect GitHub.');
-      }
-
-      try {
-        await withOAuthCallbackTimeout(
-          upsertGitHubConnection(user.id, {
-            accessToken: providerToken,
-            refreshToken: providerRefreshToken,
-          }),
-          'GitHub connection storage'
-        );
-        console.info('GitHub OAuth connection saved.', { userId: user.id });
-      } catch (error) {
-        console.error('GitHub OAuth connection could not be saved.', {
-          userId: user.id,
-          error,
+      } else {
+        after(async () => {
+          try {
+            await withOAuthCallbackTimeout(
+              upsertGitHubConnection(user.id, {
+                accessToken: providerToken,
+                refreshToken: providerRefreshToken,
+              }),
+              'GitHub connection storage'
+            );
+            console.info('GitHub OAuth connection saved.', { userId: user.id });
+          } catch (error) {
+            console.warn('GitHub OAuth connection could not be saved; GitHub can be reconnected.', {
+              userId: user.id,
+              error,
+            });
+          }
         });
-        throw error;
       }
     }
 
     if (githubIdentity.userId) {
-      const { error: githubIdentitySyncError } = await withOAuthCallbackTimeout(
-        supabaseAdmin
-          .from('profiles')
-          .update({
-            github_user_id: githubIdentity.userId,
-            ...(gitHandle || githubIdentity.username
-              ? { github_username: gitHandle ?? githubIdentity.username }
-              : {}),
-          })
-          .eq('id', user.id),
-        'GitHub identity sync'
-      );
-
-      if (githubIdentitySyncError) {
-        console.warn('GitHub identity linked, but its provider ID could not be saved:', githubIdentitySyncError);
-      }
+      after(async () => {
+        try {
+          const { error: githubIdentitySyncError } = await withOAuthCallbackTimeout(
+            supabaseAdmin
+              .from('profiles')
+              .update({
+                github_user_id: githubIdentity.userId,
+                ...(gitHandle || githubIdentity.username
+                  ? { github_username: gitHandle ?? githubIdentity.username }
+                  : {}),
+              })
+              .eq('id', user.id),
+            'GitHub identity sync'
+          );
+          if (githubIdentitySyncError) throw githubIdentitySyncError;
+        } catch (error) {
+          console.warn('GitHub identity linked, but its provider ID could not be saved:', error);
+        }
+      });
     }
 
     const onboardingWasCompleted =
@@ -397,19 +400,20 @@ export async function GET(request: NextRequest) {
       !onboardingWasCompleted &&
       (user.user_metadata?.is_new_user === true || accountAgeMs < 15 * 60 * 1000);
 
-    const { error: metadataUpdateError } = await withOAuthCallbackTimeout(
-      supabaseAdmin.auth.admin.updateUserById(user.id, {
-        user_metadata: {
-          ...user.user_metadata,
-          is_new_user: isNewUser,
-          username: finalUsername,
-        },
-      }),
-      'user metadata update'
-    );
-
-    if (metadataUpdateError) {
-      console.warn('OAuth profile saved, but username metadata could not be synchronized:', metadataUpdateError);
+    try {
+      const { error: metadataUpdateError } = await withOAuthCallbackTimeout(
+        supabaseAdmin.auth.admin.updateUserById(user.id, {
+          user_metadata: {
+            ...user.user_metadata,
+            is_new_user: isNewUser,
+            username: finalUsername,
+          },
+        }),
+        'user metadata update'
+      );
+      if (metadataUpdateError) throw metadataUpdateError;
+    } catch (error) {
+      console.warn('OAuth profile saved, but username metadata could not be synchronized:', error);
     }
 
     after(() =>

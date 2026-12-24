@@ -1186,7 +1186,12 @@ export function AssetPreviewModal({
               )}
 
               {isFolder && auditMode === 'proof' && liveProject?.id ? (
-                <ScoreTrajectory folderId={liveProject.id} revision={`${liveProject.updated_at ?? ''}:${score}:${isReAuditing}`} />
+                <ScoreTrajectory
+                  folderId={liveProject.id}
+                  revision={`${liveProject.updated_at ?? ''}:${score}:${isReAuditing}`}
+                  isOwner={canViewRecommendations}
+                  onViewFindings={hasWorkspaceAuditReport ? () => setAuditMode('upskilling') : undefined}
+                />
               ) : null}
 
               {downloadFeedback ? (

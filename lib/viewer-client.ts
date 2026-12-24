@@ -113,6 +113,15 @@ export function useViewerProfile() {
   });
   const [loading, setLoading] = useState(authEnabled && !bootstrap?.user);
   const [session, setSession] = useState<Session | null>(null);
+  const [sessionHydrated, setSessionHydrated] = useState(!authEnabled);
+  const [sessionHydrationError, setSessionHydrationError] = useState(false);
+  const [sessionRetry, setSessionRetry] = useState(0);
+  const [authStateRevision, setAuthStateRevision] = useState(0);
+  const retrySessionHydration = useCallback(() => {
+    setSessionHydrationError(false);
+    setLoading(true);
+    setSessionRetry((revision) => revision + 1);
+  }, []);
   const [user, setUser] = useState<User | null>(() => bootstrap?.user ?? null);
   const [profile, setProfile] = useState<ViewerProfile | null>(() => bootstrap?.profile ?? null);
   const [error, setError] = useState<string | null>(null);
@@ -205,15 +214,16 @@ export function useViewerProfile() {
       }
 
       if (sessionResult === 'timeout') {
-        console.warn('Viewer session check timed out; showing public auth content.');
-        setSession(null);
-        setUser(null);
-        setProfile(null);
-        setError(null);
-        syncWorkspaceAuthCache(null);
-        hasLoadedViewerRef.current = true;
-        setLoading(false);
-        return;
+        await new Promise((resolve) => window.setTimeout(resolve, 450));
+        if (!canCommit()) return;
+        sessionResult = await readSession();
+        if (!canCommit()) return;
+        if (sessionResult === 'timeout') {
+          console.warn('Viewer session check timed out.');
+          setSessionHydrationError(true);
+          setLoading(false);
+          return;
+        }
       }
 
       let {
@@ -222,7 +232,7 @@ export function useViewerProfile() {
       } = sessionResult;
 
       const persistedState = readPersistedAuthState();
-      if (!currentSession?.user && persistedState.loginStatus === 'loggedIn' && !hasLoadedViewerRef.current) {
+      if (!currentSession?.user && (persistedState.loginStatus === 'loggedIn' || hasPendingBootstrapProfileRef.current)) {
         await new Promise((resolve) => window.setTimeout(resolve, 450));
 
         if (!canCommit()) {
@@ -236,13 +246,8 @@ export function useViewerProfile() {
         }
 
         if (retryResult === 'timeout') {
-          console.warn('Viewer session retry timed out; showing public auth content.');
-          setSession(null);
-          setUser(null);
-          setProfile(null);
-          setError(null);
-          syncWorkspaceAuthCache(null);
-          hasLoadedViewerRef.current = true;
+          console.warn('Viewer session retry timed out.');
+          setSessionHydrationError(true);
           setLoading(false);
           return;
         }
@@ -252,15 +257,14 @@ export function useViewerProfile() {
       }
 
       if (sessionError) {
-        setSession(null);
-        setUser(null);
         setError(sessionError.message);
-        syncWorkspaceAuthCache(null);
-        hasLoadedViewerRef.current = true;
+        setSessionHydrationError(true);
         setLoading(false);
         return;
       }
 
+      setSessionHydrated(true);
+      setSessionHydrationError(false);
       const currentUser = currentSession?.user ?? null;
       syncWorkspaceAuthCache(currentSession ?? null);
       setSession(currentSession ?? null);
@@ -428,6 +432,12 @@ export function useViewerProfile() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === 'INITIAL_SESSION' && !nextSession?.user &&
+          (hasPendingBootstrapProfileRef.current || readPersistedAuthState().loginStatus === 'loggedIn')) {
+        // A server-validated or recently signed-in viewer can briefly see an
+        // empty browser session during hydration. Let loadViewer retry it.
+        return;
+      }
       if (authRefreshTimerRef.current) {
         window.clearTimeout(authRefreshTimerRef.current);
       }
@@ -436,6 +446,12 @@ export function useViewerProfile() {
       // This prevents a late response for the previous account from winning.
       viewerLoadRevisionRef.current += 1;
       syncWorkspaceAuthCache(nextSession ?? null);
+
+      if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'TOKEN_REFRESHED') {
+        setSessionHydrated(true);
+        setSessionHydrationError(false);
+        if (event !== 'INITIAL_SESSION') setAuthStateRevision((revision) => revision + 1);
+      }
 
       setSession(nextSession ?? null);
       setUser(nextSession?.user ?? null);
@@ -478,10 +494,11 @@ export function useViewerProfile() {
       }
       subscription.unsubscribe();
     };
-  }, [bootstrap, pathname, router, supabase, syncWorkspaceAuthCache, mutate]);
+  }, [bootstrap, pathname, router, supabase, syncWorkspaceAuthCache, mutate, sessionRetry]);
 
   return {
     authEnabled,
+    authStateRevision,
     error,
     hasAccessToken: Boolean(session?.access_token),
     isAuthLoading: loading,
@@ -491,6 +508,9 @@ export function useViewerProfile() {
     setProfile,
     persistedRole,
     session,
+    sessionHydrated,
+    sessionHydrationError,
+    retrySessionHydration,
     supabase,
     user,
     viewer: user
