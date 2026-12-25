@@ -43,14 +43,46 @@ class AuditV2Fixtures(unittest.TestCase):
                   [userId, sessionToken]
                 );'''
             static, result = grade({"services/auth.js": code})
-            self.assertTrue(any(s["rule"] == "plaintext_token" and s["severityTier"] == "critical" for s in static["signals"]))
+            self.assertTrue(any(s["rule"] == "plaintext_token_storage" and s["severityTier"] == "critical" for s in static["signals"]))
             self.assertLessEqual(result["calibration"]["score"], 68)
         orm = "const sessionToken = uuid(); await sessions.create(\n { userId, sessionToken: sessionToken }\n);"
-        self.assertIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": orm})["signals"]})
+        self.assertIn("plaintext_token_storage", {s["rule"] for s in analyze_repository({"auth.js": orm})["signals"]})
         hashed = "const tokenHash = crypto.createHash('sha256').update(sessionToken).digest('hex');\ndb.raw(\n 'INSERT INTO user_sessions (session_token) VALUES (?)',\n [tokenHash]\n);"
-        self.assertNotIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": hashed})["signals"]})
+        self.assertNotIn("plaintext_token_storage", {s["rule"] for s in analyze_repository({"auth.js": hashed})["signals"]})
         secure = "const userId = uuid(); const sessionToken = encrypt(raw); db.query('INSERT INTO sessions (user_id, session_token) VALUES (?, ?)', [userId, sessionToken]);"
-        self.assertNotIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": secure})["signals"]})
+        self.assertNotIn("plaintext_token_storage", {s["rule"] for s in analyze_repository({"auth.js": secure})["signals"]})
+
+    def test_precise_runtime_and_literal_credential_findings(self):
+        code = """const jwtSecret = 'PROD_SECRET_MUST_NOT_LEAK';
+const sessionToken = crypto.randomBytes(32).toString('hex');
+db.raw(
+  'INSERT INTO user_sessions (user_id, session_token) VALUES (?, ?)',
+  [userId, sessionToken]
+);"""
+        static, result = grade({"auth.js": code})
+        token = next(s for s in static["signals"] if s["rule"] == "plaintext_token_storage")
+        literal = next(s for s in static["signals"] if s["rule"] == "hardcoded_secret")
+        self.assertIn("sessionToken", token["text"])
+        self.assertIn("user_sessions", token["actionable_fix"])
+        self.assertIn("sha256", token["actionable_fix"])
+        self.assertNotIn("hardcoded", (token["text"] + token["actionable_fix"]).lower())
+        self.assertNotIn("environment", token["actionable_fix"].lower())
+        self.assertIn("environment variables", literal["actionable_fix"])
+        self.assertIn("rotate", literal["actionable_fix"])
+        self.assertNotIn("PROD_SECRET_MUST_NOT_LEAK", str(static["signals"]))
+        self.assertEqual(len(result["findings"]), 2)
+
+    def test_static_remediation_uses_export_symbol_and_password_hash(self):
+        files = {"routes.js": "const users = require('./users'); users.registerUser();",
+                 "users.js": "exports.lookup = () => {};",
+                 "auth.js": "db.query('INSERT INTO users (password) VALUES (?)', [password]);"}
+        _, result = grade(files)
+        missing = next(f for f in result["findings"] if f["rule"] == "missing_export")
+        password = next(f for f in result["findings"] if f["rule"] == "plaintext_token_storage")
+        self.assertIn("registerUser", missing["actionable_fix"])
+        self.assertIn("users.js", missing["actionable_fix"])
+        self.assertIn("bcrypt", password["actionable_fix"])
+        self.assertIn("argon2", password["actionable_fix"])
 
     def test_routes_with_inert_entrypoint_are_critical(self):
         static, result = grade({"server.js": "const routes = require('./routes/users'); module.exports = routes;",
@@ -70,7 +102,7 @@ class AuditV2Fixtures(unittest.TestCase):
         }
         static, result = grade(files, [{"file_path": "logger.js", "text": "Centralized logging is used."}])
         rules = {signal["rule"] for signal in static["signals"]}
-        self.assertTrue({"broken_entrypoint", "missing_export", "plaintext_token", "logging_bypassed"} <= rules)
+        self.assertTrue({"broken_entrypoint", "missing_export", "plaintext_token_storage", "logging_bypassed"} <= rules)
         self.assertEqual(result["strengths"], [])
         self.assertLessEqual(result["calibration"]["score"], 55)
 

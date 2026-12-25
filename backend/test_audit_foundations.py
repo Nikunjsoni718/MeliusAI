@@ -81,12 +81,12 @@ class AuditFoundationTests(unittest.TestCase):
         for digest in ("crypto.createHash('sha256').update(raw).digest('hex')",
                        "crypto.createHmac('sha256', key).update(raw).digest('hex')"):
             code = f"const sessionToken = {digest}; db.query('INSERT INTO user_sessions(session_token) VALUES ($1)', [sessionToken]);"
-            self.assertNotIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": code})["signals"]})
+            self.assertNotIn("plaintext_token_storage", {s["rule"] for s in analyze_repository({"auth.js": code})["signals"]})
 
     def test_raw_session_token_is_critical_and_capped(self):
         code = "db.query('INSERT INTO user_sessions(session_token) VALUES ($1)', [sessionToken]);"
         static = analyze_repository({"auth.js": code})
-        self.assertIn("plaintext_token", {s["rule"] for s in static["signals"]})
+        self.assertIn("plaintext_token_storage", {s["rule"] for s in static["signals"]})
         model = {"findings": [], "strengths": [], "rubric": {key: 100 for key in ("security", "correctness", "architecture", "readiness")}}
         self.assertLessEqual(finalize_report(model, static, {"auth.js"})["calibration"]["score"], 68)
 

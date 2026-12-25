@@ -6987,6 +6987,7 @@ async def run_repository_audit_v2(
 ) -> Dict[str, Any]:
     """Run one evidence-grounded repository judge over a bounded snapshot."""
     static = audit_static_analyzer.analyze_repository(files, coverage_gaps=coverage_gaps)
+    audit_engine_v2.attach_signal_excerpts(static, files, delta)
     if delta is None:
         sections = []
         remaining = 100_000
@@ -7013,6 +7014,10 @@ async def run_repository_audit_v2(
         "existing active file path. Provide file-accurate findings, severityTier critical/high/medium/low, "
         "category boot/wiring/runtime/security or other, a concrete actionable_fix, a stable rule name, "
         "and the affected symbol when applicable (for example missing_export and registerUser). "
+        "In each finding text and actionable_fix, name the specific offending symbol, route, function, "
+        "or database table supported by the supplied evidence. For plaintext_token_storage, prescribe hashing "
+        "the runtime token before persistence (bcrypt or argon2 for passwords); never suggest environment variables "
+        "for per-user tokens. Reserve hardcoded_secret for static credential literals and rotate exposed credentials. "
         "Do not recommend authentication middleware for intentionally public route segments: /register, /signup, "
         "/sign-up, /login, /signin, /sign-in, /logout, /refresh, /forgot-password, /reset-password, "
         "/verify-email, /health, /healthz, /ready, /metrics, /oauth, /callback, /webhook. "
@@ -7035,15 +7040,7 @@ async def run_repository_audit_v2(
         finding_id = f"v2-{index}"
         findings.append({"findingId": finding_id, "text": text, "file_path": path, "location": path,
             "severityTier": finding.get("severityTier", "medium"), "isCatastrophic": False})
-        static_fixes = {
-            "missing_export": "Export the referenced handler from its module and connect it to the route.",
-            "interpolated_query": "Replace interpolated SQL with a parameterized query and bound values.",
-            "dynamic_execution": "Remove dynamic code execution and replace it with explicit operations.",
-            "hardcoded_secret": "Remove the hardcoded credential, rotate it, and load it from secure configuration.",
-            "plaintext_token": "Store a one-way digest of the token and compare digests during verification.",
-            "broken_entrypoint": "Create and export the application, register its routes and configure the entrypoint.",
-        }
-        fix = str(finding.get("actionable_fix") or static_fixes.get(str(finding.get("rule"))) or f"Review and correct the reported issue in {path}.").strip()
+        fix = str(finding.get("actionable_fix") or audit_engine_v2.static_remediation(finding)).strip()
         directives.append({"findingId": finding_id, "text": fix})
     views = build_audit_report_views(final["strengths"], findings, directives, allow_legacy=True)
     score = final["calibration"]["score"]

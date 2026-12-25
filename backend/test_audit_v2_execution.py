@@ -63,6 +63,53 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["folder_audit"]["audit_calibration"]["critical_count"], 1)
         self.assertLessEqual(result["folder_score"], 55)
 
+    async def test_llm_token_misclassification_is_repaired(self):
+        self.response_data["findings"] = [{"file_path": "auth.js", "text": "Hardcoded credential sessionToken is stored",
+            "severityTier": "critical", "category": "security", "rule": "hardcoded_secret", "symbol": "sessionToken",
+            "actionable_fix": "Move sessionToken to environment variables or a secret manager."}]
+        code = "const sessionToken = crypto.randomBytes(32);\ndb.raw(\n 'INSERT INTO user_sessions (session_token) VALUES (?)',\n [sessionToken]\n);"
+        result = await self.run_v2({"auth.js": code}, paths=["auth.js"], coverage_gaps=[])
+        impacts = result["folder_audit"]["finding_impacts"]
+        self.assertEqual(len(impacts["cons"]), 1)
+        title, fix = impacts["cons"][0]["text"], impacts["recommendations"][0]["text"]
+        self.assertIn("sessionToken", title)
+        self.assertIn("user_sessions", fix)
+        self.assertIn("sha256", fix)
+        self.assertNotIn("hardcoded", title.lower())
+        self.assertNotIn("environment", fix.lower())
+        self.response_data["findings"][0].update(text="Hardcoded credential stored in the database", symbol="", actionable_fix="Use environment variables.")
+        result = await self.run_v2({"auth.js": code}, paths=["auth.js"], coverage_gaps=[])
+        impacts = result["folder_audit"]["finding_impacts"]
+        self.assertEqual(len(impacts["cons"]), 1)
+        self.assertIn("sessionToken", impacts["cons"][0]["text"])
+        self.assertIn("sha256", impacts["recommendations"][0]["text"])
+
+    async def test_prompt_excerpts_are_bounded_redacted_and_diff_only(self):
+        secret = "SUPERPRIVATE_LITERAL_84721"
+        code = f"const jwtSecret = '{secret}';\nconst sessionToken = crypto.randomBytes(32);\ndb.raw(\n 'INSERT INTO user_sessions (session_token) VALUES (?)',\n [sessionToken]\n);\nconst unchangedPrivate = 'DO_NOT_SEND_UNCHANGED';"
+        result = await self.run_v2({"auth.js": code, "data.json": '{"secret":"JSON_CONTENT"}'}, paths=["auth.js", "data.json"], coverage_gaps=[])
+        self.assertNotIn(secret, self.prompts[-1])
+        self.assertNotIn("JSON_CONTENT", self.prompts[-1])
+        self.assertNotIn(secret, str(result))
+        with self.assertLogs("audit-v2-telemetry", level="INFO") as records:
+            audit_engine_v2.log_repository_audit(logging.getLogger("audit-v2-telemetry"), mode="full",
+                internal_score=68, published_score=68, cap_triggered=68, coverage_status="complete", static_signals_count=2, latency_ms=1)
+        self.assertNotIn(secret, str(records.output))
+        static = audit_static_analyzer.analyze_repository({"auth.js": code, "data.json": '{"secret":"JSON_CONTENT"}'})
+        audit_engine_v2.attach_signal_excerpts(static, {"auth.js": code, "data.json": '{}'}, None)
+        self.assertTrue(any(signal.get("excerpt") for signal in static["signals"]))
+        for signal in static["signals"]:
+            self.assertLessEqual(len(signal.get("excerpt", [])), 5)
+            self.assertNotIn(secret, str(signal.get("excerpt", [])))
+            self.assertNotIn("JSON_CONTENT", str(signal.get("excerpt", [])))
+        delta = {"files": [{"filename": "auth.js", "patch": "@@ -2,0 +2,2 @@\n+const sessionToken = crypto.randomBytes(32);\n+db.raw("},
+                           {"filename": "data.json", "patch": "+JSON_CONTENT"}]}
+        await self.run_v2({"auth.js": code, "data.json": '{}'}, paths=["auth.js", "data.json"], coverage_gaps=[], delta=delta, previous={})
+        self.assertIn("3: db.raw(", self.prompts[-1])
+        self.assertNotIn("DO_NOT_SEND_UNCHANGED", self.prompts[-1])
+        self.assertNotIn(secret, self.prompts[-1])
+        self.assertNotIn("JSON_CONTENT", self.prompts[-1])
+
     async def test_incremental_does_not_send_unchanged_source_or_json(self):
         await self.run_v2({"unchanged.js": "UNCHANGED_PRIVATE_SOURCE", "changed.js": "let x=1"},
                           paths=["unchanged.js", "changed.js"], coverage_gaps=[],
@@ -88,8 +135,9 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "_run_repository_verification")
         head = "a" * 40
         state = {"repository": "owner/repo", "branch": "main", "last_verified_commit_sha": head,
-                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
+                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
         calls = []
+        saves, snapshots = [], []
 
         class Query:
             def __init__(self, name): self.name = name
@@ -109,6 +157,7 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def get_state(*_): return state
         async def snapshot(*_): return {"files": {"app.js": "let x = 1"}, "paths": ["app.js"], "coverage_gaps": []}
         async def save(*_, **kwargs):
+            saves.append(kwargs)
             self.assertEqual(kwargs["audit_kind"], "baseline")
             return {"id": "diff", "files": [], "total_insertions": 0, "total_deletions": 0}
         async def finalize(_service, _state, _id, report):
@@ -120,6 +169,9 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def async_value(value): return value
         async def run_thread(fn): return fn()
         async def no_op(*_, **__): return []
+        async def record_snapshot(*_, **__):
+            snapshots.append(True)
+            return []
         diffs = SimpleNamespace(get_repository_state=get_state, GitHubReader=Reader, validate_sha=lambda sha: sha,
                                 load_analysis_snapshot=snapshot, CumulativeDiff=lambda *x: x,
                                 save_workspace_diff=save, finalize_verified_audit=finalize, DiffServiceError=RuntimeError)
@@ -133,7 +185,7 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
                      "is_trackable_github_asset": lambda _: True, "run_repository_audit_v2": v2,
                      "build_verified_repository_report": lambda report: {"score": 75, "delta_summary": "done", "engine_version": report["engine_version"]},
                      "_repository_audit_response": lambda report, **kwargs: {"report": report, **kwargs},
-                     "_record_completed_repository_audit_notification": no_op, "persist_folder_audit_snapshots": no_op,
+                     "_record_completed_repository_audit_notification": no_op, "persist_folder_audit_snapshots": record_snapshot,
                      "logger": logging.getLogger("audit-v2-test"), "HTTPException": RuntimeError}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "backend/main.py", "exec"), namespace)
         run = namespace["_run_repository_verification"]
@@ -142,6 +194,8 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
             first = await run(payload, object(), "owner")
             second = await run(payload, object(), "owner")
         self.assertEqual(len(calls), 1)
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(len(snapshots), 1)
         self.assertEqual(calls[0]["delta"]["files"], [])
         self.assertFalse(first["no_changes"])
         self.assertTrue(second["no_changes"])

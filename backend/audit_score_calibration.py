@@ -6,7 +6,7 @@ import posixpath
 import re
 from typing import Any
 
-ENGINE_VERSION = "repository-audit-v2.2"
+ENGINE_VERSION = "repository-audit-v2.2.1"
 WEIGHTS = {"security": 0.35, "correctness": 0.30, "architecture": 0.20, "readiness": 0.15}
 
 

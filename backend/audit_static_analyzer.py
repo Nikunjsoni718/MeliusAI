@@ -14,6 +14,7 @@ CONFIG_NAMES = frozenset({"package.json", "tsconfig.json", "jsconfig.json"})
 MAX_CONFIG_BYTES = 32 * 1024
 JS_EXTENSIONS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
 PUBLIC_ROUTE_SEGMENTS = frozenset({"register", "signup", "sign-up", "login", "signin", "sign-in", "logout", "refresh", "forgot-password", "reset-password", "verify-email", "health", "healthz", "ready", "metrics", "oauth", "callback", "webhook"})
+SECRET_ASSIGNMENT = re.compile(r"\b(?P<name>[\w$]*(?:secret|api[_-]?key|password|passwd)[\w$]*)['\"]?\s*[:=]\s*(?P<quote>['\"`])(?P<value>[^'\"`\r\n]+)(?P=quote)", re.I)
 
 
 def _call_body(code: str, executable: str, opening: int) -> str:
@@ -63,7 +64,10 @@ def _plaintext_token_writes(code: str, executable: str):
             column = columns[index] if is_sql and index < len(columns) else ""
             generated_credential = value in generated and bool(re.search(r"token|api[_-]?key|password", part + " " + column, re.I))
             if value not in secured and (generated_credential or re.fullmatch(token_name, value, re.I)):
-                yield call.start()
+                table_match = re.search(r"\b(?:INSERT\s+INTO|UPDATE)\s+([\w.]+)", body, re.I) if is_sql else None
+                table = table_match.group(1) if table_match else call.group().rsplit(".", 1)[0].strip()
+                credential_type = "password" if re.search(r"password|passwd", value + " " + part + " " + column, re.I) else "token"
+                yield call.start(), value, table, credential_type
                 break
 
 
@@ -184,13 +188,13 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
         except (ValueError, TypeError):
             gaps.append(f"Configuration could not be parsed: {path}")
 
-    def add(path: str, rule: str, tier: str, offset: int, text: str, category: str = "security", symbol: str = "") -> None:
+    def add(path: str, rule: str, tier: str, offset: int, text: str, category: str = "security", symbol: str = "", **details: Any) -> None:
         line = clean[path].count("\n", 0, offset) + 1
         signals.append({"stable_id": f"{rule}:{path}:{line}", "rule": rule, "file_path": path, "line": line,
-                        "severityTier": tier, "category": category, "text": text, "confidence": "confirmed", "symbol": symbol})
+                        "severityTier": tier, "category": category, "text": text, "confidence": "confirmed", "symbol": symbol, **details})
 
-    def candidate(path: str, rule: str, tier: str, offset: int, text: str) -> None:
-        add(path, rule, tier, offset, text)
+    def candidate(path: str, rule: str, tier: str, offset: int, text: str, symbol: str = "") -> None:
+        add(path, rule, tier, offset, text, symbol=symbol)
         signals[-1]["confidence"] = "candidate"
         gaps.append(f"Manual verification required: {rule}: {path}:{signals[-1]['line']}")
 
@@ -228,7 +232,7 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
                 continue
             for call in re.finditer(r"\b" + re.escape(alias) + r"\.(\w+)\b", executable):
                 if call.group(1) not in exports[target]:
-                    add(path, "missing_export", "critical", call.start(), f"Referenced export {call.group(1)} is absent from {target}.", "wiring", call.group(1))
+                    add(path, "missing_export", "critical", call.start(), f"Referenced export {call.group(1)} is absent from {target}.", "wiring", call.group(1), target_path=target)
         for match in re.finditer(r"\bimport\s+(?:\*\s+as\s+)?(\w+)\s+from\s*[\"']([^\"']+)[\"']", code):
             target = _resolve(path, match.group(2), paths, aliases)
             if target in incoming:
@@ -240,21 +244,31 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             for item in match.group(1).split(","):
                 name = re.match(r"\s*(\w+)", item)
                 if name and name.group(1) not in exports[target]:
-                    add(path, "missing_export", "critical", match.start(), f"Imported export {name.group(1)} is absent from {target}.", "wiring", name.group(1))
+                    add(path, "missing_export", "critical", match.start(), f"Imported export {name.group(1)} is absent from {target}.", "wiring", name.group(1), target_path=target)
         for match in re.finditer(r"\b(?:eval\s*\(|new\s+Function\s*\()", executable):
-            add(path, "dynamic_execution", "critical", match.start(), "Dynamic code execution is present.")
+            symbol = "eval" if match.group().startswith("eval") else "Function"
+            add(path, "dynamic_execution", "critical", match.start(), f"{symbol} executes dynamically constructed code.", symbol=symbol)
         for match in re.finditer(r"\b(?:exec|execSync)\s*\(\s*`[^`]*\$\{[^}]*(?:req\.|request\.|input)[^}]*\}", code, re.I):
             if executable[match.start()] != " ":
                 add(path, "command_injection", "critical", match.start(), "Request input is interpolated into a shell command.")
         for match in re.finditer(r"\b(?:db\.query|db\.raw|sequelize\.query|execute)\s*\(\s*(?:`[^`]*\$\{|['\"][^'\"]*['\"]\s*\+)", code, re.I):
             if executable[match.start()] != " ":
-                add(path, "interpolated_query", "critical", match.start(), "A raw query is constructed using interpolation or concatenation.")
-        for match in re.finditer(r"\b(?:jwt[_-]?secret|api[_-]?key|client[_-]?secret)\s*[:=]\s*([\"'])([^\"']{8,})\1", code, re.I):
-            value = match.group(2).lower()
-            if executable[match.start()] != " " and not any(word in value for word in ("example", "placeholder", "replace", "dummy", "test")):
-                add(path, "hardcoded_secret", "critical", match.start(), "A credential appears to be hardcoded in source.")
-        for offset in _plaintext_token_writes(code, executable):
-            add(path, "plaintext_token", "critical", offset, "A credential is passed directly to a database write.")
+                symbol = match.group().split("(", 1)[0].strip()
+                add(path, "interpolated_query", "critical", match.start(), f"{symbol} constructs a raw SQL query using interpolation or concatenation.", symbol=symbol)
+        for match in SECRET_ASSIGNMENT.finditer(code):
+            value = match.group("value").lower()
+            quoted_key = match.start() > 0 and code[match.start() - 1] in "'\"" and code[match.end("name")] == code[match.start() - 1]
+            colon = re.search(r":", code[match.end("name"):match.start("value")])
+            quoted_key = bool(quoted_key and colon and executable[match.end("name") + colon.start()] == ":")
+            if (executable[match.start()] != " " or quoted_key) and "${" not in value and value not in {"example", "placeholder", "replace", "dummy", "test"}:
+                name = match.group("name")
+                add(path, "hardcoded_secret", "critical", match.start(), f"A static credential literal is assigned to {name}.", symbol=name,
+                    actionable_fix=f"Remove the literal assigned to {name}, load it from environment variables or a secret manager, and rotate the exposed credential.")
+        for offset, symbol, table, credential_type in _plaintext_token_writes(code, executable):
+            target = f" in {table}" if table else " in the database"
+            guidance = ("Hash passwords with bcrypt or argon2" if credential_type == "password" else "Hash opaque tokens with crypto.createHash('sha256') or HMAC")
+            add(path, "plaintext_token_storage", "critical", offset, f"{symbol} is stored without hashing{target}.", symbol=symbol, table=table, credential_type=credential_type,
+                actionable_fix=f"{guidance} before persisting {symbol}{target}; compare the resulting hashes during verification.")
         for match in re.finditer(r"\b(?:price|amount|total|tax|payment)\w*\s*[*\-/+]\s*(?:\w+|\d)", mask_strings(code), re.I):
             if not re.search(r"\b(?:Decimal|BigNumber|dinero|cents|minorUnits)\b", code, re.I):
                 gaps.append(f"Review financial precision: {path}:{code.count(chr(10), 0, match.start()) + 1}")
@@ -266,9 +280,9 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             route, handlers = match.group(2), match.group(3)
             public_route = any(segment.lower() in PUBLIC_ROUTE_SEGMENTS for segment in route.split("/"))
             if not public_route and not re.search(r"auth|protect|session|permission", handlers, re.I) and not re.search(r"\b(?:router|app)\.use\s*\([^\n]*(?:auth|protect|session|permission)", code, re.I):
-                candidate(path, "missing_auth", "high", match.start(), f"Write route {route} has no visible authentication middleware; verify upstream protection.")
+                candidate(path, "missing_auth", "high", match.start(), f"Write route {route} has no visible authentication middleware; verify upstream protection.", route)
             if re.search(r":(?:id|userId|accountId)\b", route, re.I) and not re.search(r"owner|ownership|user\.id|userId|accountId|authorize", handlers, re.I):
-                candidate(path, "possible_idor", "high", match.start(), f"Route {route} requires an ownership check in its handler or service.")
+                candidate(path, "possible_idor", "high", match.start(), f"Route {route} requires an ownership check in its handler or service.", route)
         if re.search(r"jwt\.verify\s*\(", code) and re.search(r"session", " ".join(source_paths), re.I) and not re.search(r"session", code, re.I):
             candidate(path, "disconnected_auth", "high", 0, "JWT verification has no visible session linkage; verify revocation and authentication wiring.")
 
@@ -282,7 +296,7 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
         dependencies = config.get("dependencies") or {}
         if target in clean and isinstance(dependencies, dict) and "express" in dependencies:
             if not re.search(r"\b(?:express\s*\(|createServer\s*\(|\.listen\s*\(|\.use\s*\(|module\.exports|export\s+default)", clean[target]):
-                add(target, "broken_entrypoint", "critical", 0, "The configured Express entrypoint does not create or export an application.", "boot")
+                add(target, "broken_entrypoint", "critical", 0, f"Entrypoint {target} does not create or export an Express application.", "boot")
     # A high score needs affirmative evidence, not merely an absence of
     # findings: start from a bootable entrypoint and follow resolved imports.
     entrypoints = set()
@@ -298,7 +312,7 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             code = mask_strings(clean[path])
             if not re.search(r"\b(?:express|fastify|koa|createServer)\s*\(|\b(?:app|server)\.(?:use|listen)\s*\(", code, re.I):
                 if not any(s["rule"] == "broken_entrypoint" and s["file_path"] == path for s in signals):
-                    add(path, "broken_entrypoint", "critical", 0, "The entrypoint neither creates an application/server nor mounts routes.", "boot")
+                    add(path, "broken_entrypoint", "critical", 0, f"Entrypoint {path} neither creates an application/server nor mounts routes.", "boot")
     def has_route(path: str) -> bool:
         code = clean[path]
         executable = mask_strings(code)
@@ -351,7 +365,8 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
         for path, code in clean.items():
             if re.search(r"(?:errorhandler|error_handler)", path, re.I):
                 for match in re.finditer(r"\bconsole\.(?:error|log)\s*\(", mask_strings(code)):
-                    add(path, "logging_bypassed", "medium", match.start(), "The error handler writes directly to console while the custom logger is not imported.", "maintainability")
+                    symbol = match.group().split("(", 1)[0].strip()
+                    add(path, "logging_bypassed", "medium", match.start(), f"The error handler uses {symbol} while the custom logger is not imported.", "maintainability", symbol)
     return {"signals": signals, "coverage_gaps": sorted(set(gaps)), "coverage_complete": not gaps,
             "wiring_verified": wiring_verified, "security_verified": security_verified,
             "imported_files": sorted(path for path, count in incoming.items() if count),
