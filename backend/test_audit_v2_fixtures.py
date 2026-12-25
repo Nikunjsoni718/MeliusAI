@@ -13,6 +13,51 @@ def grade(files, strengths=None):
 
 
 class AuditV2Fixtures(unittest.TestCase):
+    def test_paraphrased_static_findings_merge_without_losing_symbols(self):
+        files = {"routes/userRoutes.js": "const users = require('../users'); users.registerUser(); users.getUserProfile();",
+                 "users.js": "exports.lookup = () => {};", "logger.js": "exports.log = x => x;",
+                 "middleware/errorHandler.js": "console.error(error);"}
+        static = analyze_repository(files)
+        model = {"rubric": RUBRIC, "strengths": [], "findings": [
+            {"file_path": "routes/userRoutes.js", "text": "registerUser is missing from the module exports", "severityTier": "critical", "category": "wiring"},
+            {"file_path": "routes/userRoutes.js", "text": "getUserProfile is not exported by the module", "severityTier": "critical", "category": "wiring"},
+            {"file_path": "middleware/errorHandler.js", "text": "errorHandler directly uses console.error instead of the logger", "severityTier": "medium", "category": "other"},
+        ]}
+        result = finalize_report(model, static, set(files))
+        self.assertEqual(len(result["findings"]), 3)
+        self.assertEqual(result["calibration"]["critical_count"], 2)
+        self.assertEqual(result["calibration"]["score"], 49)
+
+    def test_public_route_segments_are_not_flagged_but_private_routes_are(self):
+        public = ["register", "signup", "sign-up", "login", "signin", "sign-in", "logout", "refresh", "forgot-password", "reset-password", "verify-email", "health", "healthz", "ready", "metrics", "oauth", "callback", "webhook"]
+        routes = "\n".join(f"router.post('/api/{segment.upper()}', handler);" for segment in public)
+        routes += "\nrouter.post('/api/register-user', handler);\nrouter.post('/api/private', handler);"
+        missing = [s for s in analyze_repository({"routes.js": routes})["signals"] if s["rule"] == "missing_auth"]
+        self.assertEqual(len(missing), 2)
+
+    def test_multiline_raw_token_calls_and_safe_hashes(self):
+        for call in ("db.raw", "db.query", "pool.query"):
+            code = f'''const sessionToken = crypto.randomBytes(32).toString('hex');
+                {call}(
+                  "INSERT INTO user_sessions (user_id, session_token) VALUES (?, ?)",
+                  [userId, sessionToken]
+                );'''
+            static, result = grade({"services/auth.js": code})
+            self.assertTrue(any(s["rule"] == "plaintext_token" and s["severityTier"] == "critical" for s in static["signals"]))
+            self.assertLessEqual(result["calibration"]["score"], 68)
+        orm = "const sessionToken = uuid(); await sessions.create(\n { userId, sessionToken: sessionToken }\n);"
+        self.assertIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": orm})["signals"]})
+        hashed = "const tokenHash = crypto.createHash('sha256').update(sessionToken).digest('hex');\ndb.raw(\n 'INSERT INTO user_sessions (session_token) VALUES (?)',\n [tokenHash]\n);"
+        self.assertNotIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": hashed})["signals"]})
+        secure = "const userId = uuid(); const sessionToken = encrypt(raw); db.query('INSERT INTO sessions (user_id, session_token) VALUES (?, ?)', [userId, sessionToken]);"
+        self.assertNotIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": secure})["signals"]})
+
+    def test_routes_with_inert_entrypoint_are_critical(self):
+        static, result = grade({"server.js": "const routes = require('./routes/users'); module.exports = routes;",
+                                "routes/users.js": "exports.router = router;"})
+        self.assertTrue(any(s["rule"] == "broken_entrypoint" and s["severityTier"] == "critical" for s in static["signals"]))
+        self.assertLessEqual(result["calibration"]["score"], 55)
+
     def test_false_98_trap(self):
         files = {
             "package.json": '{"main":"server.js","dependencies":{"express":"4"}}',

@@ -2,10 +2,42 @@
 from __future__ import annotations
 
 import math
+import posixpath
+import re
 from typing import Any
 
-ENGINE_VERSION = "repository-audit-v2"
+ENGINE_VERSION = "repository-audit-v2.2"
 WEIGHTS = {"security": 0.35, "correctness": 0.30, "architecture": 0.20, "readiness": 0.15}
+
+
+def canonical_finding_key(finding: dict[str, Any]) -> tuple[str, str, str]:
+    """Identify supported root causes without conflating different missing symbols."""
+    path = posixpath.normpath(str(finding.get("file_path") or finding.get("location") or "").strip().replace("\\", "/")).lower()
+    text = str(finding.get("text") or finding.get("title") or "")
+    rule = re.sub(r"[^a-z0-9]+", "_", str(finding.get("rule") or "").lower()).strip("_")
+    aliases = {"logging_bypassed": "console_bypass", "bypassed_logging": "console_bypass",
+               "missing_handler": "missing_export", "unexported_handler": "missing_export",
+               "missing_route_handler": "missing_export", "undefined_export": "missing_export",
+               "plaintext_session_token": "plaintext_token", "plaintext_token_storage": "plaintext_token"}
+    rule = aliases.get(rule, rule)
+    if not rule:
+        lower = text.lower()
+        if re.search(r"export|handler|symbol", lower) and re.search(r"missing|absent|undefined|not\s+(?:being\s+)?export|does(?:n't| not)\s+export|unexported|not defined", lower):
+            rule = "missing_export"
+        elif re.search(r"console|logg?ing|logger", lower) and re.search(r"bypass|instead|unused|unimported|not\s+(?:used|imported)|direct", lower):
+            rule = "console_bypass"
+        elif re.search(r"token|api.?key|session", lower) and re.search(r"plaintext|plain text|unhash|raw|without\s+(?:a\s+)?hash", lower):
+            rule = "plaintext_token"
+    symbol = str(finding.get("symbol") or finding.get("symbol_name") or "").strip()
+    if rule == "missing_export" and not symbol:
+        match = re.search(r"\b([A-Za-z_$][\w$]*[A-Z][\w$]*)\b", text)
+        if not match:
+            match = re.search(r"(?:export|handler|symbol)\s+[`'\"]?([A-Za-z_$][\w$]*)", text, re.I)
+        symbol = match.group(1) if match else ""
+    if rule:
+        return (rule, path, symbol.lower() if rule == "missing_export" and symbol else rule)
+    fallback = " ".join(text.lower().split()) or str(finding.get("stable_id") or finding.get("findingId") or "").lower()
+    return (str(finding.get("category") or "other").lower(), path, fallback)
 
 
 def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, coverage_complete: bool, security_verified: bool, wiring_verified: bool = False) -> dict[str, Any]:
@@ -17,21 +49,16 @@ def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, c
             raise ValueError(f"Invalid rubric score: {name}")
         values[name] = min(100.0, max(0.0, float(value)))
     weighted = sum(values[key] * weight for key, weight in WEIGHTS.items())
-    unique: dict[str, dict[str, Any]] = {}
+    unique: dict[tuple[str, str, str], dict[str, Any]] = {}
     for finding in findings:
         if not isinstance(finding, dict):
             continue
-        path = str(finding.get("file_path") or finding.get("location") or "").strip().lower()
-        rule = str(finding.get("rule") or "").strip().lower()
-        text = " ".join(str(finding.get("text") or finding.get("title") or "").lower().split())
-        if path and rule:
-            key = f"{path}|{rule}"
-        elif text:
-            key = f"{path}|{text}"
-        else:
-            key = str(finding.get("stable_id") or finding.get("findingId") or "").strip()
-        if key.strip("|"):
-            unique.setdefault(key, finding)
+        key = canonical_finding_key(finding)
+        if key[2]:
+            current = unique.get(key)
+            rank = {"critical": 3, "high": 2, "medium": 1, "warning": 1, "low": 0, "optimization": 0}
+            if current is None or rank.get(str(finding.get("severityTier") or finding.get("severity_tier") or finding.get("severity") or "").lower(), 0) > rank.get(str(current.get("severityTier") or current.get("severity_tier") or current.get("severity") or "").lower(), 0):
+                unique[key] = finding
     cap = 100
     critical = 0
     for finding in unique.values():

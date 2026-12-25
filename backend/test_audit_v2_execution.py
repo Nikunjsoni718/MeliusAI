@@ -17,15 +17,18 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         tree = ast.parse(Path("backend/main.py").read_text(encoding="utf-8"))
         node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "run_repository_audit_v2")
         captured = self.prompts = []
-
-        class Response:
-            def model_dump(self):
-                return {"executive_summary": "Review completed.", "strengths": [], "findings": [],
+        systems = self.systems = []
+        response_data = self.response_data = {"executive_summary": "Review completed.", "strengths": [], "findings": [],
                         "security_verified": False,
                         "rubric": {key: 100 for key in ("security", "correctness", "architecture", "readiness")}}
 
+        class Response:
+            def model_dump(self):
+                return response_data
+
         async def provider(_schema, _system, prompt, **_kwargs):
             captured.append(prompt)
+            systems.append(_system)
             return Response()
 
         def views(pros, cons, directives, **_kwargs):
@@ -48,6 +51,17 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(result["folder_score"], 68)
         self.assertNotIn("json-only-data", self.prompts[0])
         self.assertTrue(result["folder_audit"]["engine_version"])
+        self.assertIn("/register", self.systems[0])
+        self.assertIn("/login", self.systems[0])
+
+    async def test_paraphrased_missing_export_does_not_make_duplicate_card(self):
+        self.response_data["findings"] = [{"file_path": "routes.js", "text": "registerUser is not exported by users", "severityTier": "high", "category": "wiring"}]
+        files = {"routes.js": "const users = require('./users'); users.registerUser();",
+                 "users.js": "exports.lookup = () => {};"}
+        result = await self.run_v2(files, paths=list(files), coverage_gaps=[])
+        self.assertEqual(len(result["folder_audit"]["finding_impacts"]["cons"]), 1)
+        self.assertEqual(result["folder_audit"]["audit_calibration"]["critical_count"], 1)
+        self.assertLessEqual(result["folder_score"], 55)
 
     async def test_incremental_does_not_send_unchanged_source_or_json(self):
         await self.run_v2({"unchanged.js": "UNCHANGED_PRIVATE_SOURCE", "changed.js": "let x=1"},
@@ -74,7 +88,7 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "_run_repository_verification")
         head = "a" * 40
         state = {"repository": "owner/repo", "branch": "main", "last_verified_commit_sha": head,
-                 "previous_verified_report": {"score": 80, "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
+                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
         calls = []
 
         class Query:

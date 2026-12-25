@@ -8,9 +8,9 @@ import logging
 from typing import Any
 
 try:
-    from .audit_score_calibration import ENGINE_VERSION, calibrate_score
+    from .audit_score_calibration import ENGINE_VERSION, calibrate_score, canonical_finding_key
 except ImportError:
-    from audit_score_calibration import ENGINE_VERSION, calibrate_score
+    from audit_score_calibration import ENGINE_VERSION, calibrate_score, canonical_finding_key
 
 EXCLUDED_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml"}
 
@@ -161,7 +161,7 @@ def build_incremental_prompt(delta: dict[str, Any], previous: dict[str, Any], st
         lines.append("[JSON file omitted]")
     for signal in static.get("signals", [])[:100]:
         if isinstance(signal, dict) and not excluded_model_path(str(signal.get("file_path") or "")):
-            lines.append(f"Static signal ({_safe_text(signal.get('severityTier'), 16)}, {_safe_text(signal.get('confidence'), 16)}): {_safe_text(signal.get('file_path'), 300)}:{int(signal.get('line') or 0)} — {_safe_text(signal.get('text'), 500)}")
+            lines.append(f"Static signal ({_safe_text(signal.get('severityTier'), 16)}, {_safe_text(signal.get('confidence'), 16)}, rule={_safe_text(signal.get('rule'), 80)}, symbol={_safe_text(signal.get('symbol'), 80)}): {_safe_text(signal.get('file_path'), 300)}:{int(signal.get('line') or 0)} — {_safe_text(signal.get('text'), 500)}")
     if static.get("coverage_gaps"):
         lines.append("Static analysis has incomplete coverage; do not assume missing evidence proves safety.")
     return "\n".join(lines)
@@ -171,6 +171,8 @@ def finalize_report(model: dict[str, Any], static: dict[str, Any], valid_paths: 
     """Validate model paths and merge confirmed critical static signals."""
     allowed = {p.replace("\\", "/") for p in valid_paths if not excluded_model_path(p)}
     findings: list[dict[str, Any]] = []
+    known: dict[tuple[str, str, str], dict[str, Any]] = {}
+    rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
     for item in model.get("findings", []):
         if not isinstance(item, dict):
             continue
@@ -181,14 +183,29 @@ def finalize_report(model: dict[str, Any], static: dict[str, Any], valid_paths: 
         tier = str(item.get("severityTier") or item.get("severity") or "medium").lower()
         tier = {"warning": "medium", "optimization": "low"}.get(tier, tier)
         normalized["severityTier"] = tier if tier in {"critical", "high", "medium", "low"} else "medium"
-        findings.append(normalized)
-    known = {(str(x.get("file_path")), str(x.get("rule") or "")) for x in findings}
+        key = canonical_finding_key(normalized)
+        if key in known:
+            if rank[normalized["severityTier"]] > rank[known[key]["severityTier"]]:
+                known[key].update(normalized)
+        else:
+            findings.append(normalized)
+            known[key] = normalized
     for signal in static.get("signals", []):
         if not isinstance(signal, dict) or signal.get("confidence") != "confirmed" or signal.get("severityTier") not in {"critical", "high", "medium"}:
             continue
-        if signal.get("file_path") not in allowed or (signal.get("file_path"), signal.get("rule")) in known:
+        if signal.get("file_path") not in allowed:
+            continue
+        key = canonical_finding_key(signal)
+        existing = known.get(key)
+        if existing is not None:
+            if rank.get(signal["severityTier"], 0) > rank.get(existing["severityTier"], 0):
+                existing["severityTier"] = signal["severityTier"]
+                existing["category"] = signal.get("category", existing.get("category"))
+            if signal.get("category") in {"boot", "wiring", "runtime"} and signal["severityTier"] == "critical":
+                existing["category"] = signal["category"]
             continue
         findings.append(dict(signal))
+        known[key] = findings[-1]
     strengths = []
     dead = set(static.get("unreferenced_files", []))
     bad_paths = {str(f.get("file_path")) for f in findings if str(f.get("severityTier", "")).lower() in {"critical", "high"}}

@@ -13,6 +13,58 @@ from typing import Any
 CONFIG_NAMES = frozenset({"package.json", "tsconfig.json", "jsconfig.json"})
 MAX_CONFIG_BYTES = 32 * 1024
 JS_EXTENSIONS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+PUBLIC_ROUTE_SEGMENTS = frozenset({"register", "signup", "sign-up", "login", "signin", "sign-in", "logout", "refresh", "forgot-password", "reset-password", "verify-email", "health", "healthz", "ready", "metrics", "oauth", "callback", "webhook"})
+
+
+def _call_body(code: str, executable: str, opening: int) -> str:
+    """Return a balanced call body using the string-masked source for delimiters."""
+    depth = 0
+    for i in range(opening, len(executable)):
+        if executable[i] == "(":
+            depth += 1
+        elif executable[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return code[opening + 1:i]
+    return ""
+
+
+def _plaintext_token_writes(code: str, executable: str):
+    """Find raw credential variables passed to SQL or ORM writes, across lines."""
+    secure = r"(?:createHash|createHmac|scrypt|bcrypt|argon2|pbkdf2|encrypt|cipher)"
+    token_name = r"(?:\w*(?:session|refresh|reset|auth)[_]*token\w*|\w*api[_]*key\w*|\w*password\w*)"
+    generated = set(re.findall(r"\b(?:const|let|var)\s+(\w+)\s*=\s*(?:crypto\.)?(?:randomBytes|randomUUID|uuid)\s*\(", code, re.I))
+    secured = set()
+    for assignment in re.finditer(r"\b(?:const|let|var)\s+(\w+)\s*=\s*([^;]+)", code):
+        if re.search(secure, assignment.group(2), re.I):
+            secured.add(assignment.group(1))
+    calls = re.finditer(r"\b(?:(?:db|pool)\.(?:query|raw)|execute|[\w.]+\.(?:create|insert|upsert|update))\s*\(", executable, re.I)
+    for call in calls:
+        body = _call_body(code, executable, call.end() - 1)
+        is_sql = bool(re.search(r"\b(?:INSERT\s+INTO|UPDATE)\b", body, re.I))
+        if is_sql:
+            params = re.search(r",\s*\[([\s\S]*?)\]", body)
+            if not params or not re.search(r"token|api[_-]?key|password", body[:params.start()], re.I):
+                continue
+            values = params.group(1)
+            columns_match = re.search(r"\bINSERT\s+INTO\s+[\w.]+\s*\(([^)]*)\)", body, re.I)
+            columns = [column.strip() for column in columns_match.group(1).split(",")] if columns_match else []
+        elif re.search(r"\.(?:create|insert|upsert|update)\s*\($", call.group(), re.I):
+            values = body
+        else:
+            continue
+        for index, part in enumerate(values.split(",")):
+            if re.search(secure, part, re.I):
+                continue
+            # For object properties inspect the value, not the key.
+            value = part.split(":", 1)[-1].strip().strip("{} \t\r\n")
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", value):
+                continue
+            column = columns[index] if is_sql and index < len(columns) else ""
+            generated_credential = value in generated and bool(re.search(r"token|api[_-]?key|password", part + " " + column, re.I))
+            if value not in secured and (generated_credential or re.fullmatch(token_name, value, re.I)):
+                yield call.start()
+                break
 
 
 def is_allowed_config(path: str) -> bool:
@@ -132,10 +184,10 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
         except (ValueError, TypeError):
             gaps.append(f"Configuration could not be parsed: {path}")
 
-    def add(path: str, rule: str, tier: str, offset: int, text: str, category: str = "security") -> None:
+    def add(path: str, rule: str, tier: str, offset: int, text: str, category: str = "security", symbol: str = "") -> None:
         line = clean[path].count("\n", 0, offset) + 1
         signals.append({"stable_id": f"{rule}:{path}:{line}", "rule": rule, "file_path": path, "line": line,
-                        "severityTier": tier, "category": category, "text": text, "confidence": "confirmed"})
+                        "severityTier": tier, "category": category, "text": text, "confidence": "confirmed", "symbol": symbol})
 
     def candidate(path: str, rule: str, tier: str, offset: int, text: str) -> None:
         add(path, rule, tier, offset, text)
@@ -176,7 +228,7 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
                 continue
             for call in re.finditer(r"\b" + re.escape(alias) + r"\.(\w+)\b", executable):
                 if call.group(1) not in exports[target]:
-                    add(path, "missing_export", "critical", call.start(), f"Referenced export {call.group(1)} is absent from {target}.", "wiring")
+                    add(path, "missing_export", "critical", call.start(), f"Referenced export {call.group(1)} is absent from {target}.", "wiring", call.group(1))
         for match in re.finditer(r"\bimport\s+(?:\*\s+as\s+)?(\w+)\s+from\s*[\"']([^\"']+)[\"']", code):
             target = _resolve(path, match.group(2), paths, aliases)
             if target in incoming:
@@ -188,7 +240,7 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             for item in match.group(1).split(","):
                 name = re.match(r"\s*(\w+)", item)
                 if name and name.group(1) not in exports[target]:
-                    add(path, "missing_export", "critical", match.start(), f"Imported export {name.group(1)} is absent from {target}.", "wiring")
+                    add(path, "missing_export", "critical", match.start(), f"Imported export {name.group(1)} is absent from {target}.", "wiring", name.group(1))
         for match in re.finditer(r"\b(?:eval\s*\(|new\s+Function\s*\()", executable):
             add(path, "dynamic_execution", "critical", match.start(), "Dynamic code execution is present.")
         for match in re.finditer(r"\b(?:exec|execSync)\s*\(\s*`[^`]*\$\{[^}]*(?:req\.|request\.|input)[^}]*\}", code, re.I):
@@ -201,20 +253,8 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             value = match.group(2).lower()
             if executable[match.start()] != " " and not any(word in value for word in ("example", "placeholder", "replace", "dummy", "test")):
                 add(path, "hardcoded_secret", "critical", match.start(), "A credential appears to be hardcoded in source.")
-        for match in re.finditer(r"\b(?:password|sessionToken|refreshToken|resetToken)\s*:\s*(\w+)", code, re.I):
-            context = code[max(0, match.start() - 220):match.end() + 80]
-            if re.search(r"\.(?:create|insert|upsert|update)\s*\(", context) and not re.search(r"hash|scrypt|bcrypt|argon2|pbkdf2|hmac", context, re.I):
-                variable = match.group(1)
-                generation = re.search(r"\b(?:const|let|var)\s+" + re.escape(variable) + r"\s*=\s*(?:crypto\.)?(?:randomBytes|randomUUID|uuid)\s*\(", code)
-                if generation and executable[match.start()] != " ":
-                    add(path, "plaintext_token", "critical", match.start(), "A generated authentication token is written directly to storage.")
-                else:
-                    gaps.append(f"Review possible plaintext credential storage: {path}:{code.count(chr(10), 0, match.start()) + 1}")
-        for match in re.finditer(r"\b(?:db\.query|execute)\s*\(\s*([\"'`])\s*(?:INSERT|UPDATE)\b[^\n]*?\1\s*,\s*\[([^\]]+)\]", code, re.I):
-            sql = match.group(0)
-            if re.search(r"\b(?:(?:session|reset|refresh|api)[_a-z]*token|password)\b", sql, re.I) and re.search(r"\b(?:(?:session|reset|refresh|api)Token|password)\b", match.group(2), re.I):
-                if not re.search(r"hash|scrypt|bcrypt|argon2|pbkdf2|hmac", match.group(2), re.I) and not re.search(r"\b(?:(?:session|reset|refresh|api)Token|password)\s*=\s*[^;\n]*(?:hash|scrypt|bcrypt|argon2|pbkdf2|hmac)", code, re.I):
-                    add(path, "plaintext_token", "critical", match.start(), "A credential is passed directly to a database write.")
+        for offset in _plaintext_token_writes(code, executable):
+            add(path, "plaintext_token", "critical", offset, "A credential is passed directly to a database write.")
         for match in re.finditer(r"\b(?:price|amount|total|tax|payment)\w*\s*[*\-/+]\s*(?:\w+|\d)", mask_strings(code), re.I):
             if not re.search(r"\b(?:Decimal|BigNumber|dinero|cents|minorUnits)\b", code, re.I):
                 gaps.append(f"Review financial precision: {path}:{code.count(chr(10), 0, match.start()) + 1}")
@@ -224,7 +264,8 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             gaps.append(f"Dynamic module resolution: {path}")
         for match in re.finditer(r"\b(?:router|app)\.(?:post|put|patch|delete)\s*\(\s*([\"'])([^\"']+)\1\s*,([^;\n]*)", code, re.I):
             route, handlers = match.group(2), match.group(3)
-            if not re.search(r"auth|protect|session|permission", handlers, re.I) and not re.search(r"\b(?:router|app)\.use\s*\([^\n]*(?:auth|protect|session|permission)", code, re.I):
+            public_route = any(segment.lower() in PUBLIC_ROUTE_SEGMENTS for segment in route.split("/"))
+            if not public_route and not re.search(r"auth|protect|session|permission", handlers, re.I) and not re.search(r"\b(?:router|app)\.use\s*\([^\n]*(?:auth|protect|session|permission)", code, re.I):
                 candidate(path, "missing_auth", "high", match.start(), f"Write route {route} has no visible authentication middleware; verify upstream protection.")
             if re.search(r":(?:id|userId|accountId)\b", route, re.I) and not re.search(r"owner|ownership|user\.id|userId|accountId|authorize", handlers, re.I):
                 candidate(path, "possible_idor", "high", match.start(), f"Route {route} requires an ownership check in its handler or service.")
@@ -252,6 +293,12 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
                 entrypoints.add(resolved)
     if not entrypoints:
         entrypoints = {path for path in source_paths if posixpath.basename(path).lower() in {"server.js", "server.ts", "app.js", "app.ts", "index.js", "index.ts"}}
+    if any("routes" in path.lower().split("/") for path in source_paths):
+        for path in entrypoints:
+            code = mask_strings(clean[path])
+            if not re.search(r"\b(?:express|fastify|koa|createServer)\s*\(|\b(?:app|server)\.(?:use|listen)\s*\(", code, re.I):
+                if not any(s["rule"] == "broken_entrypoint" and s["file_path"] == path for s in signals):
+                    add(path, "broken_entrypoint", "critical", 0, "The entrypoint neither creates an application/server nor mounts routes.", "boot")
     def has_route(path: str) -> bool:
         code = clean[path]
         executable = mask_strings(code)
