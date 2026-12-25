@@ -63,6 +63,30 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["folder_audit"]["audit_calibration"]["critical_count"], 1)
         self.assertLessEqual(result["folder_score"], 55)
 
+    async def test_target_module_missing_exports_match_route_static_signals(self):
+        route = "routes/userRoutes.js"
+        target = "controllers/userController.js"
+        files = {route: "const user = require('../controllers/userController'); user.registerUser(); user.getUserProfile();",
+                 target: "exports.listUsers = () => {};"}
+        self.response_data["findings"] = [
+            {"file_path": target, "text": f"{symbol} is not exported by userController", "rule": "missing_export",
+             "symbol": symbol, "severityTier": "high", "category": "wiring", "actionable_fix": f"Export {symbol}."}
+            for symbol in ("registerUser", "getUserProfile")
+        ]
+        result = await self.run_v2(files, paths=list(files), coverage_gaps=[])
+        findings = result["folder_audit"]["finding_impacts"]["cons"]
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(result["folder_audit"]["audit_calibration"]["critical_count"], 2)
+        self.assertEqual(result["folder_score"], 49)
+
+    async def test_cross_file_identity_normalizes_broken_imports(self):
+        from backend.audit_score_calibration import canonical_finding_key, calibrate_score
+        first = {"file_path": "routes/users.js", "rule": "broken_import", "symbol": "registerUser", "severityTier": "critical", "category": "wiring"}
+        second = {"file_path": "controllers/users.js", "rule": "broken_import", "symbol": "REGISTERUSER", "severityTier": "critical", "category": "wiring"}
+        self.assertEqual(canonical_finding_key(first), canonical_finding_key(second))
+        rubric = {key: 100 for key in ("security", "correctness", "architecture", "readiness")}
+        self.assertEqual(calibrate_score(rubric, [first, second], coverage_complete=True, security_verified=True)["critical_count"], 1)
+
     async def test_llm_token_misclassification_is_repaired(self):
         self.response_data["findings"] = [{"file_path": "auth.js", "text": "Hardcoded credential sessionToken is stored",
             "severityTier": "critical", "category": "security", "rule": "hardcoded_secret", "symbol": "sessionToken",
@@ -135,7 +159,7 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "_run_repository_verification")
         head = "a" * 40
         state = {"repository": "owner/repo", "branch": "main", "last_verified_commit_sha": head,
-                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
+                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.1", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
         calls = []
         saves, snapshots = [], []
 

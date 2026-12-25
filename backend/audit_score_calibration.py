@@ -6,7 +6,7 @@ import posixpath
 import re
 from typing import Any
 
-ENGINE_VERSION = "repository-audit-v2.2.1"
+ENGINE_VERSION = "repository-audit-v2.2.2"
 WEIGHTS = {"security": 0.35, "correctness": 0.30, "architecture": 0.20, "readiness": 0.15}
 
 
@@ -29,13 +29,16 @@ def canonical_finding_key(finding: dict[str, Any]) -> tuple[str, str, str]:
         elif re.search(r"token|api.?key|session", lower) and re.search(r"plaintext|plain text|unhash|raw|without\s+(?:a\s+)?hash", lower):
             rule = "plaintext_token"
     symbol = str(finding.get("symbol") or finding.get("symbol_name") or "").strip()
-    if rule == "missing_export" and not symbol:
+    cross_file_rules = {"missing_export", "broken_import"}
+    if rule in cross_file_rules and not symbol:
         match = re.search(r"\b([A-Za-z_$][\w$]*[A-Z][\w$]*)\b", text)
         if not match:
-            match = re.search(r"(?:export|handler|symbol)\s+[`'\"]?([A-Za-z_$][\w$]*)", text, re.I)
+            match = re.search(r"(?:export|import|handler|symbol)\s+[`'\"]?([A-Za-z_$][\w$]*)", text, re.I)
         symbol = match.group(1) if match else ""
     if rule:
-        return (rule, path, symbol.lower() if rule == "missing_export" and symbol else rule)
+        if rule in cross_file_rules and symbol:
+            return (rule, "", symbol.lower())
+        return (rule, path, rule)
     fallback = " ".join(text.lower().split()) or str(finding.get("stable_id") or finding.get("findingId") or "").lower()
     return (str(finding.get("category") or "other").lower(), path, fallback)
 
