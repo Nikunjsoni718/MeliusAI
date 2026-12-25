@@ -8,7 +8,7 @@ ENGINE_VERSION = "repository-audit-v2"
 WEIGHTS = {"security": 0.35, "correctness": 0.30, "architecture": 0.20, "readiness": 0.15}
 
 
-def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, coverage_complete: bool, security_verified: bool) -> dict[str, Any]:
+def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, coverage_complete: bool, security_verified: bool, wiring_verified: bool = False) -> dict[str, Any]:
     """Apply caps and unique-critical penalties before the existing storage bounds."""
     values = {}
     for name in WEIGHTS:
@@ -45,7 +45,7 @@ def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, c
             cap = min(cap, 82)
         elif tier == "medium":
             cap = min(cap, 92)
-    if not coverage_complete or not security_verified:
+    if not coverage_complete or not security_verified or not wiring_verified:
         cap = min(cap, 92)
     internal = max(0, min(100, math.floor(min(weighted, cap) - max(0, critical - 1) * 6 + 0.5)))
     return {"internal_score": internal, "score": max(15, min(98, internal)), "cap": cap,

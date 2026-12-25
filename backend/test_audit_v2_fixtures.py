@@ -48,13 +48,16 @@ class AuditV2Fixtures(unittest.TestCase):
         self.assertLessEqual(result["calibration"]["score"], 68)
 
     def test_production_style_hash_and_wiring(self):
-        files = {"server.js": "const routes = require('./routes'); app.use(routes); app.listen(3000);",
-                 "routes.js": "const logger = require('./logger'); exports.router = router;",
+        files = {"server.js": "const express = require('express'); const app = express(); const routes = require('./routes'); app.use(routes); app.listen(3000);",
+                 "routes.js": "const express = require('express'); const router = express.Router(); const logger = require('./logger'); const auth = require('./auth'); router.get('/health', auth.guard); module.exports = router;",
                  "logger.js": "exports.log = function log() {};",
-                 "auth.js": "const sessionToken = hash(rawToken); db.query('INSERT INTO user_sessions(session_token) VALUES ($1)', [sessionToken]);"}
+                 "auth.js": "const crypto = require('crypto'); const db = require('./db'); exports.guard = function guard(req,res,next) { const sessionToken = crypto.createHash('sha256').update(req.headers.authorization).digest('hex'); db.query('INSERT INTO user_sessions(session_token) VALUES ($1)', [sessionToken]); next(); };",
+                 "db.js": "exports.query = function query(sql, values) {};"}
         static, result = grade(files, [{"file_path": "routes.js", "text": "Routes are connected to the app."}])
         self.assertFalse([s for s in static["signals"] if s["severityTier"] in {"critical", "high"}])
-        self.assertGreaterEqual(result["calibration"]["score"], 90)
+        self.assertTrue(static["wiring_verified"])
+        self.assertTrue(static["security_verified"])
+        self.assertGreaterEqual(result["calibration"]["score"], 93)
 
 
 if __name__ == "__main__":

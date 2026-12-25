@@ -107,6 +107,8 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
     clean = {path: strip_comments(files[path]) for path in source_paths}
     signals: list[dict[str, Any]] = []
     incoming: dict[str, int] = {path: 0 for path in source_paths}
+    edges: dict[str, set[str]] = {path: set() for path in source_paths}
+    bindings: dict[str, dict[str, str]] = {path: {} for path in source_paths}
     exports: dict[str, set[str]] = {}
     configurations: dict[str, dict[str, Any]] = {}
     aliases: list[tuple[str, str]] = []
@@ -162,16 +164,23 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             target = _resolve(path, specifier, paths, aliases)
             if target in incoming:
                 incoming[target] += 1
+                edges[path].add(target)
             elif specifier.startswith("."):
                 gaps.append(f"Unresolved import: {path}: {specifier}")
         for match in re.finditer(r"\b(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*[\"']([^\"']+)[\"']\s*\)", code):
             alias, specifier = match.group(1), match.group(2)
             target = _resolve(path, specifier, paths, aliases)
+            if target in incoming:
+                bindings[path][alias] = target
             if target not in exports or not exports[target]:
                 continue
             for call in re.finditer(r"\b" + re.escape(alias) + r"\.(\w+)\b", executable):
                 if call.group(1) not in exports[target]:
                     add(path, "missing_export", "critical", call.start(), f"Referenced export {call.group(1)} is absent from {target}.", "wiring")
+        for match in re.finditer(r"\bimport\s+(?:\*\s+as\s+)?(\w+)\s+from\s*[\"']([^\"']+)[\"']", code):
+            target = _resolve(path, match.group(2), paths, aliases)
+            if target in incoming:
+                bindings[path][match.group(1)] = target
         for match in re.finditer(r"\bimport\s*\{([^{}]+)\}\s*from\s*[\"']([^\"']+)[\"']", code):
             target = _resolve(path, match.group(2), paths, aliases)
             if target not in exports or not exports[target]:
@@ -233,6 +242,63 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
         if target in clean and isinstance(dependencies, dict) and "express" in dependencies:
             if not re.search(r"\b(?:express\s*\(|createServer\s*\(|\.listen\s*\(|\.use\s*\(|module\.exports|export\s+default)", clean[target]):
                 add(target, "broken_entrypoint", "critical", 0, "The configured Express entrypoint does not create or export an application.", "boot")
+    # A high score needs affirmative evidence, not merely an absence of
+    # findings: start from a bootable entrypoint and follow resolved imports.
+    entrypoints = set()
+    for config_path, config in configurations.items():
+        if posixpath.basename(config_path).lower() == "package.json" and isinstance(config.get("main"), str):
+            resolved = _resolve(config_path, "./" + config["main"].lstrip("./"), paths)
+            if resolved in clean:
+                entrypoints.add(resolved)
+    if not entrypoints:
+        entrypoints = {path for path in source_paths if posixpath.basename(path).lower() in {"server.js", "server.ts", "app.js", "app.ts", "index.js", "index.ts"}}
+    def has_route(path: str) -> bool:
+        code = clean[path]
+        executable = mask_strings(code)
+        match = re.search(r"\b(?:app|router)\.(?:get|post|put|patch|delete)\s*\(\s*([\"'])/[^\"']*\1\s*,", code, re.I)
+        return bool(match and executable[match.start()] != " ")
+
+    def imports_route(start: str) -> bool:
+        seen = set()
+        pending = [start]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if has_route(current):
+                return True
+            pending.extend(edges[current] - seen)
+        return False
+
+    roots = set()
+    for path in entrypoints:
+        code = clean[path]
+        executable = mask_strings(code)
+        app_initialized = bool(re.search(r"\b(?:const|let|var)\s+app\s*=\s*(?:express|fastify|koa)\s*\(", executable, re.I))
+        boots = app_initialized and bool(re.search(r"\bapp\.listen\s*\(|\bcreateServer\s*\(\s*app\s*\)", executable))
+        inline_routes = has_route(path)
+        linked_routes = any(re.search(r"\.use\s*\(\s*(?:,\s*)?" + re.escape(binding) + r"\b", executable) and imports_route(target) for binding, target in bindings[path].items())
+        if boots and (inline_routes or linked_routes):
+            roots.add(path)
+    reachable = set(roots)
+    pending = list(roots)
+    while pending:
+        for target in edges[pending.pop()] - reachable:
+            reachable.add(target)
+            pending.append(target)
+    wiring_verified = bool(roots) and not any(s["confidence"] == "confirmed" and s["rule"] in {"missing_export", "broken_entrypoint"} for s in signals)
+    security_verified = False
+    for path in reachable:
+        code = clean[path]
+        executable = mask_strings(code)
+        query_match = re.search(r"\b(?:db\.query|execute)\s*\(\s*([\"'`])[^\n]*?(?:\$\d+|\?)[^\n]*?\1\s*,\s*\[", code, re.I)
+        parameterized = bool(query_match and executable[query_match.start()] != " ")
+        hashing = bool(re.search(r"\b(?:createHash|createHmac|scrypt|bcrypt|argon2|pbkdf2)\s*\(", executable, re.I))
+        guard = bool(re.search(r"\b(?:app|router)\.use\s*\([^\n]*(?:auth|validat|schema|protect)", executable, re.I))
+        if parameterized or hashing or guard:
+            security_verified = True
+            break
     unreferenced = sorted(path for path, count in incoming.items() if not count)
     if any(posixpath.basename(path).lower().startswith("logger.") for path in unreferenced):
         for path, code in clean.items():
@@ -240,6 +306,7 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
                 for match in re.finditer(r"\bconsole\.(?:error|log)\s*\(", mask_strings(code)):
                     add(path, "logging_bypassed", "medium", match.start(), "The error handler writes directly to console while the custom logger is not imported.", "maintainability")
     return {"signals": signals, "coverage_gaps": sorted(set(gaps)), "coverage_complete": not gaps,
+            "wiring_verified": wiring_verified, "security_verified": security_verified,
             "imported_files": sorted(path for path, count in incoming.items() if count),
             "unreferenced_files": unreferenced,
             "untrusted_comment_files": sorted(path for path in source_paths if re.search(r"(?i)(ignore\s+(?:all|previous)|good\s+pattern|replaces\s+console\.error)", files[path]) and files[path] != clean[path]),

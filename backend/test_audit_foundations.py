@@ -5,7 +5,7 @@ from unittest import mock
 
 from backend.audit_score_calibration import calibrate_score
 from backend.audit_static_analyzer import analyze_repository
-from backend.audit_engine_v2 import build_incremental_prompt, engine_v2_enabled, finalize_report, log_repository_audit
+from backend.audit_engine_v2 import build_incremental_prompt, engine_v2_enabled, finalize_report, guard_model_prompt, log_repository_audit
 
 
 class AuditFoundationTests(unittest.TestCase):
@@ -24,7 +24,9 @@ class AuditFoundationTests(unittest.TestCase):
         high = {key: 100 for key in ("security", "correctness", "architecture", "readiness")}
         low = {key: 0 for key in high}
         self.assertEqual(calibrate_score(high, [], coverage_complete=False, security_verified=True)["score"], 92)
-        self.assertEqual(calibrate_score(high, [], coverage_complete=True, security_verified=True)["score"], 98)
+        self.assertEqual(calibrate_score(high, [], coverage_complete=True, security_verified=True, wiring_verified=True)["score"], 98)
+        self.assertEqual(calibrate_score(high, [], coverage_complete=True, security_verified=True, wiring_verified=False)["score"], 92)
+        self.assertEqual(calibrate_score(high, [], coverage_complete=True, security_verified=False, wiring_verified=True)["score"], 92)
         self.assertEqual(calibrate_score(low, [], coverage_complete=True, security_verified=True)["score"], 15)
 
     def test_different_model_ids_do_not_duplicate_the_same_finding(self):
@@ -60,6 +62,34 @@ class AuditFoundationTests(unittest.TestCase):
         self.assertNotIn("nested-secret", prompt)
         self.assertIn("console.log('changed')", prompt)
 
+    def test_final_guard_strips_json_diff_sections_and_warns(self):
+        prompt = ('diff --git a/package-lock.json b/package-lock.json\n'
+                  '--- a/package-lock.json\n+++ b/package-lock.json\n+LOCK_SECRET\n'
+                  'diff --git a/data.json b/data.json\n--- a/data.json\n+++ b/data.json\n+DATA_SECRET\n'
+                  'diff --git a/src/main.js b/src/main.js\n--- a/src/main.js\n+++ b/src/main.js\n+run();\n'
+                  '+const payload = {\n+  "value": "MULTILINE_JSON_SECRET"\n+};\n+after();\n'
+                  'Previous summary: {"nested":{"secret":"RAW_JSON_SECRET"}}\n')
+        with self.assertLogs("prompt-guard-test", level="WARNING") as records:
+            filtered = guard_model_prompt(prompt, logging.getLogger("prompt-guard-test"))
+        for forbidden in ("LOCK_SECRET", "DATA_SECRET", "RAW_JSON_SECRET", "MULTILINE_JSON_SECRET"):
+            self.assertNotIn(forbidden, filtered)
+        self.assertIn("+run();", filtered)
+        self.assertIn("+after();", filtered)
+        self.assertEqual(len(records.output), 1)
+
+    def test_hashed_tokens_do_not_trigger_plaintext_finding(self):
+        for digest in ("crypto.createHash('sha256').update(raw).digest('hex')",
+                       "crypto.createHmac('sha256', key).update(raw).digest('hex')"):
+            code = f"const sessionToken = {digest}; db.query('INSERT INTO user_sessions(session_token) VALUES ($1)', [sessionToken]);"
+            self.assertNotIn("plaintext_token", {s["rule"] for s in analyze_repository({"auth.js": code})["signals"]})
+
+    def test_raw_session_token_is_critical_and_capped(self):
+        code = "db.query('INSERT INTO user_sessions(session_token) VALUES ($1)', [sessionToken]);"
+        static = analyze_repository({"auth.js": code})
+        self.assertIn("plaintext_token", {s["rule"] for s in static["signals"]})
+        model = {"findings": [], "strengths": [], "rubric": {key: 100 for key in ("security", "correctness", "architecture", "readiness")}}
+        self.assertLessEqual(finalize_report(model, static, {"auth.js"})["calibration"]["score"], 68)
+
     def test_unknown_finding_paths_are_discarded(self):
         model = {"findings": [{"file_path": "missing.js", "text": "bad"}], "strengths": [],
                  "rubric": {key: 100 for key in ("security", "correctness", "architecture", "readiness")}}
@@ -67,10 +97,22 @@ class AuditFoundationTests(unittest.TestCase):
         self.assertEqual(result["findings"], [])
         self.assertEqual(result["calibration"]["score"], 92)
 
+    def test_unverified_wiring_or_medium_static_finding_caps_score(self):
+        model = {"findings": [], "strengths": [], "security_verified": True,
+                 "rubric": {key: 100 for key in ("security", "correctness", "architecture", "readiness")}}
+        base = {"coverage_complete": True, "security_verified": True, "wiring_verified": False, "signals": []}
+        self.assertEqual(finalize_report(model, base, {"app.js"})["calibration"]["score"], 92)
+        medium = {"rule": "logging_bypassed", "file_path": "app.js", "text": "Logging is bypassed.",
+                  "severityTier": "medium", "confidence": "confirmed"}
+        base.update(wiring_verified=True, signals=[medium])
+        self.assertEqual(finalize_report(model, base, {"app.js"})["calibration"]["score"], 92)
+
     def test_feature_flag_and_safe_telemetry(self):
         with mock.patch.dict("os.environ", {"AUDIT_ENGINE_V2_ENABLED": "false"}):
             self.assertFalse(engine_v2_enabled())
         with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(engine_v2_enabled())
+        with mock.patch.dict("os.environ", {"AUDIT_ENGINE_V2_ENABLED": "true"}):
             self.assertTrue(engine_v2_enabled())
         with self.assertLogs("audit-foundation", level="INFO") as records:
             log_repository_audit(logging.getLogger("audit-foundation"), mode="cache_hit", internal_score=None,

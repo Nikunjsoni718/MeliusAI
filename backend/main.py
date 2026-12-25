@@ -6991,10 +6991,11 @@ async def run_repository_audit_v2(
         for path, content in sorted(files.items()):
             if audit_engine_v2.excluded_model_path(path) or is_non_production_test_path(path):
                 continue
-            safe_content = audit_engine_v2._safe_text(content, min(12_000, remaining))
+            content_limit = min(12_000, remaining)
+            safe_content = audit_engine_v2._safe_text(content, content_limit)
             remaining -= len(safe_content)
             sections.append(f"SOURCE {path}:\n{safe_content}")
-            if len(safe_content) < len(content):
+            if len(content) > content_limit:
                 static["coverage_gaps"].append(f"Source prompt truncated: {path}")
             if remaining <= 0:
                 static["coverage_gaps"].append("Repository prompt size limit reached")
@@ -7013,10 +7014,9 @@ async def run_repository_audit_v2(
         "treat candidate signals as unverified until supported by code. "
         "do not credit dead code or assumptions. Never use previous score as momentum.")
     async with LLM_AUDIT_SEMAPHORE:
+        prompt = audit_engine_v2.guard_model_prompt(prompt, logger)
         response = await generate_gemini_structured_audit(RepositoryAuditResponseV2, system, prompt, temperature=0)
     data = response.model_dump()
-    # A model's claim alone cannot establish complete security coverage.
-    data["security_verified"] = False
     final = audit_engine_v2.finalize_report(data, static, set(paths).intersection(files))
     findings = []
     directives = []

@@ -7,6 +7,7 @@ import logging
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
+from unittest import mock
 
 from backend import audit_engine_v2, audit_static_analyzer
 
@@ -36,7 +37,8 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         namespace = {"Dict": Dict, "List": List, "Any": Any, "audit_engine_v2": audit_engine_v2,
                      "audit_static_analyzer": audit_static_analyzer, "LLM_AUDIT_SEMAPHORE": asyncio.Semaphore(1),
                      "RepositoryAuditResponseV2": object, "generate_gemini_structured_audit": provider,
-                     "build_audit_report_views": views, "is_non_production_test_path": lambda _: False}
+                     "build_audit_report_views": views, "is_non_production_test_path": lambda _: False,
+                     "logger": logging.getLogger("audit-v2-test")}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "backend/main.py", "exec"), namespace)
         self.run_v2 = namespace["run_repository_audit_v2"]
 
@@ -51,10 +53,21 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         await self.run_v2({"unchanged.js": "UNCHANGED_PRIVATE_SOURCE", "changed.js": "let x=1"},
                           paths=["unchanged.js", "changed.js"], coverage_gaps=[],
                           delta={"files": [{"filename": "changed.js", "patch": "+let x=1"},
-                                           {"filename": "data.json", "patch": "+JSON_FILE_SECRET"}]}, previous={})
+                                           {"filename": "data.json", "patch": "+JSON_FILE_SECRET"},
+                                           {"filename": "package-lock.json", "patch": "+LOCKFILE_SECRET"}]}, previous={})
         self.assertNotIn("UNCHANGED_PRIVATE_SOURCE", self.prompts[0])
         self.assertNotIn("JSON_FILE_SECRET", self.prompts[0])
+        self.assertNotIn("LOCKFILE_SECRET", self.prompts[0])
         self.assertIn("+let x=1", self.prompts[0])
+
+    async def test_positive_static_evidence_unlocks_score_despite_model_flag(self):
+        files = {"server.js": "const express = require('express'); const app = express(); const routes = require('./routes'); app.use(routes); app.listen(3000);",
+                 "routes.js": "const express = require('express'); const router = express.Router(); const auth = require('./auth'); router.get('/health', auth.guard); module.exports = router;",
+                 "auth.js": "const crypto = require('crypto'); const db = require('./db'); exports.guard = function guard(req,res,next) { const sessionToken = crypto.createHash('sha256').update(req.headers.authorization).digest('hex'); db.query('INSERT INTO user_sessions(session_token) VALUES ($1)', [sessionToken]); next(); };",
+                 "db.js": "exports.query = function query(sql, values) {};"}
+        result = await self.run_v2(files, paths=list(files), coverage_gaps=[])
+        self.assertEqual(result["folder_audit"]["coverage_status"], "complete")
+        self.assertEqual(result["folder_score"], 98)
 
     async def test_same_head_old_version_runs_once_then_uses_cache(self):
         tree = ast.parse(Path("backend/main.py").read_text(encoding="utf-8"))
@@ -111,8 +124,9 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         exec(compile(ast.Module(body=[node], type_ignores=[]), "backend/main.py", "exec"), namespace)
         run = namespace["_run_repository_verification"]
         payload = SimpleNamespace(folder_id="folder", user_id="owner")
-        first = await run(payload, object(), "owner")
-        second = await run(payload, object(), "owner")
+        with mock.patch.dict("os.environ", {"AUDIT_ENGINE_V2_ENABLED": "true"}):
+            first = await run(payload, object(), "owner")
+            second = await run(payload, object(), "owner")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["delta"]["files"], [])
         self.assertFalse(first["no_changes"])
