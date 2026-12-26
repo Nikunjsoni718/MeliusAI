@@ -15,6 +15,55 @@ MAX_CONFIG_BYTES = 32 * 1024
 JS_EXTENSIONS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
 PUBLIC_ROUTE_SEGMENTS = frozenset({"register", "signup", "sign-up", "login", "signin", "sign-in", "logout", "refresh", "forgot-password", "reset-password", "verify-email", "health", "healthz", "ready", "metrics", "oauth", "callback", "webhook"})
 SECRET_ASSIGNMENT = re.compile(r"\b(?P<name>[\w$]*(?:secret|api[_-]?key|password|passwd)[\w$]*)['\"]?\s*[:=]\s*(?P<quote>['\"`])(?P<value>[^'\"`\r\n]+)(?P=quote)", re.I)
+SECRET_LITERAL_ASSIGNMENT = re.compile(r"\b(?P<name>[\w$]*(?:secret|token|api[_-]?key|password|passwd)[\w$]*)['\"]?\s*\]?\s*[:=]\s*(?P<quote>['\"`])(?P<value>(?:\\.|(?!(?P=quote))[^\\\r\n])*)(?P=quote)", re.I)
+KNOWN_SECRET_LITERAL = re.compile(r"(?P<quote>['\"`])(?P<value>(?:sk_live_|sk_test_|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|AIza)[A-Za-z0-9_\-]{12,})(?P=quote)")
+CRYPTO_CALL = re.compile(r"\b(?:(?:crypto\.)?(?:createHash|createHmac|scrypt(?:Sync)?|pbkdf2(?:Sync)?)|(?:bcrypt|argon2)\.(?:hash|hashSync))\s*\(", re.I)
+
+
+def redact_secret_literals(source: str) -> str:
+    """Redact secret values, leaving dynamic expressions and other literals intact."""
+    def replace(match: re.Match[str]) -> str:
+        if "${" in match.group("value"):
+            return match.group(0)
+        start = match.start("value") - match.start()
+        end = match.end("value") - match.start()
+        return match.group(0)[:start] + "[redacted]" + match.group(0)[end:]
+    return KNOWN_SECRET_LITERAL.sub(replace, SECRET_LITERAL_ASSIGNMENT.sub(replace, source))
+
+
+def _closing_brace(executable: str, opening: int) -> int:
+    depth = 0
+    for pos in range(opening, len(executable)):
+        if executable[pos] == "{":
+            depth += 1
+        elif executable[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return pos
+    return -1
+
+
+def _hashing_functions(executable: str) -> tuple[list[tuple[int, int]], list[tuple[str, int, bool]]]:
+    """Collect local function scopes and helpers with an executable crypto call."""
+    scopes: list[tuple[int, int]] = []
+    helpers: list[tuple[str, int, bool]] = []
+    definitions: list[tuple[str, int, int, int]] = []
+    definition = re.compile(r"\b(?:function\s+(?P<fn>[\w$]+)\s*\([^)]*\)|(?:const|let|var)\s+(?P<arrow>[\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>)\s*\{")
+    for match in definition.finditer(executable):
+        opening = match.end() - 1
+        end = _closing_brace(executable, opening)
+        if end < 0:
+            continue
+        scopes.append((opening, end))
+        definitions.append((match.group("fn") or match.group("arrow"), match.start(), opening, end))
+    for name, start, opening, end in definitions:
+        calls = (opening + 1 + call.start() for call in CRYPTO_CALL.finditer(executable[opening + 1:end]))
+        direct_hash = any(not any(opening < inner_start < call < inner_end < end for inner_start, inner_end in scopes) for call in calls)
+        helpers.append((name, start, direct_hash))
+    expression = re.compile(r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>\s*([^;\n{}]+)")
+    for match in expression.finditer(executable):
+        helpers.append((match.group(1), match.start(), bool(CRYPTO_CALL.search(match.group(2)))))
+    return scopes, helpers
 
 
 def _call_body(code: str, executable: str, opening: int) -> str:
@@ -32,13 +81,49 @@ def _call_body(code: str, executable: str, opening: int) -> str:
 
 def _plaintext_token_writes(code: str, executable: str):
     """Find raw credential variables passed to SQL or ORM writes, across lines."""
-    secure = r"(?:createHash|createHmac|scrypt|bcrypt|argon2|pbkdf2|encrypt|cipher)"
     token_name = r"(?:\w*(?:session|refresh|reset|auth)[_]*token\w*|\w*api[_]*key\w*|\w*password\w*)"
     generated = set(re.findall(r"\b(?:const|let|var)\s+(\w+)\s*=\s*(?:crypto\.)?(?:randomBytes|randomUUID|uuid)\s*\(", code, re.I))
-    secured = set()
-    for assignment in re.finditer(r"\b(?:const|let|var)\s+(\w+)\s*=\s*([^;]+)", code):
-        if re.search(secure, assignment.group(2), re.I):
-            secured.add(assignment.group(1))
+    scopes, helpers = _hashing_functions(executable)
+
+    def scope_at(offset: int) -> tuple[int, int] | None:
+        return min((scope for scope in scopes if scope[0] < offset < scope[1]), key=lambda scope: scope[1] - scope[0], default=None)
+
+    def secure_expression(expression: str, offset: int) -> bool:
+        if CRYPTO_CALL.search(expression) or re.search(r"\b(?:encrypt|createCipheriv)\s*\(", expression, re.I):
+            return True
+        for name in {item[0] for item in helpers}:
+            if not re.search(r"(?<![\w$.])" + re.escape(name) + r"\s*\(", expression):
+                continue
+            visible = [(scope_at(pos), pos, hashed) for helper_name, pos, hashed in helpers
+                       if helper_name == name and (scope_at(pos) is None or scope_at(pos)[0] < offset < scope_at(pos)[1])]
+            if visible and min(visible, key=lambda item: (item[0][1] - item[0][0]) if item[0] else len(executable) + 1)[2]:
+                return True
+        return False
+
+    assignments: dict[str, list[tuple[int, str]]] = {}
+    for assignment in re.finditer(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=(?!=|>)", executable):
+        depth = 0
+        end = assignment.end()
+        while end < len(executable):
+            char = executable[end]
+            if char in "([":
+                depth += 1
+            elif char in ")]":
+                depth = max(0, depth - 1)
+            if depth == 0 and char in ";\n}":
+                break
+            end += 1
+        assignments.setdefault(assignment.group(1), []).append((assignment.start(), executable[assignment.end():end]))
+
+    def securely_assigned(value: str, offset: int) -> bool:
+        eligible = [(pos, expression) for pos, expression in assignments.get(value, [])
+                    if pos < offset and (scope_at(pos) is None or scope_at(pos) == scope_at(offset))]
+        if not eligible:
+            return False
+        # A local assignment shadows a global one; later assignments win within a scope.
+        pos, expression = max(eligible, key=lambda item: (scope_at(item[0]) is not None, item[0]))
+        return secure_expression(expression, pos)
+
     calls = re.finditer(r"\b(?:(?:db|pool)\.(?:query|raw)|execute|[\w.]+\.(?:create|insert|upsert|update))\s*\(", executable, re.I)
     for call in calls:
         body = _call_body(code, executable, call.end() - 1)
@@ -55,7 +140,7 @@ def _plaintext_token_writes(code: str, executable: str):
         else:
             continue
         for index, part in enumerate(values.split(",")):
-            if re.search(secure, part, re.I):
+            if secure_expression(mask_strings(part), call.start()):
                 continue
             # For object properties inspect the value, not the key.
             value = part.split(":", 1)[-1].strip().strip("{} \t\r\n")
@@ -63,7 +148,8 @@ def _plaintext_token_writes(code: str, executable: str):
                 continue
             column = columns[index] if is_sql and index < len(columns) else ""
             generated_credential = value in generated and bool(re.search(r"token|api[_-]?key|password", part + " " + column, re.I))
-            if value not in secured and (generated_credential or re.fullmatch(token_name, value, re.I)):
+            sensitive_column = bool(re.search(r"token|api[_-]?key|password", column if is_sql else part, re.I))
+            if not securely_assigned(value, call.start()) and (generated_credential or sensitive_column or re.fullmatch(token_name, value, re.I)):
                 table_match = re.search(r"\b(?:INSERT\s+INTO|UPDATE)\s+([\w.]+)", body, re.I) if is_sql else None
                 table = table_match.group(1) if table_match else call.group().rsplit(".", 1)[0].strip()
                 credential_type = "password" if re.search(r"password|passwd", value + " " + part + " " + column, re.I) else "token"

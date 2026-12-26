@@ -9,10 +9,10 @@ from typing import Any
 
 try:
     from .audit_score_calibration import ENGINE_VERSION, calibrate_score, canonical_finding_key
-    from .audit_static_analyzer import SECRET_ASSIGNMENT, mask_strings, strip_comments
+    from .audit_static_analyzer import redact_secret_literals, strip_comments
 except ImportError:
     from audit_score_calibration import ENGINE_VERSION, calibrate_score, canonical_finding_key
-    from audit_static_analyzer import SECRET_ASSIGNMENT, mask_strings, strip_comments
+    from audit_static_analyzer import redact_secret_literals, strip_comments
 
 EXCLUDED_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml"}
 
@@ -46,7 +46,7 @@ def _safe_text(value: Any, limit: int = 1200) -> str:
     if not isinstance(value, str):
         return ""
     # Redact matched credential literals before any source is sent to the model.
-    value = SECRET_ASSIGNMENT.sub(lambda m: m.group(0)[:m.start("value") - m.start()] + "[redacted]" + m.group("quote"), value)
+    value = redact_secret_literals(value)
     # Reports are untrusted and may contain pasted configuration or credentials.
     value = re.sub(r"(?is)```\s*json\s*\n.*?```", "[structured data omitted]", value)
     decoder = json.JSONDecoder()
@@ -66,7 +66,6 @@ def _safe_text(value: Any, limit: int = 1200) -> str:
         pieces.append(value[index])
         index += 1
     value = "".join(pieces)
-    value = re.sub(r"(?i)(password|secret|token|api[_-]?key)(\s*[:=]\s*)\S+", r"\1\2[redacted]", value)
     return value.replace("\x00", "")[:limit]
 
 
@@ -128,8 +127,30 @@ def guard_model_prompt(prompt: str, logger: logging.Logger) -> str:
     return sanitized
 
 
+def _mask_json_blobs(source: str) -> str:
+    """Remove serialized JSON while retaining line positions for source excerpts."""
+    decoder = json.JSONDecoder()
+    result = list(source)
+    index = 0
+    while index < len(source):
+        if source[index] in "{[":
+            try:
+                parsed, end = decoder.raw_decode(source, index)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                if isinstance(parsed, (dict, list)):
+                    for position in range(index, end):
+                        if source[position] not in "\r\n":
+                            result[position] = " "
+                    index = end
+                    continue
+        index += 1
+    return "".join(result)
+
+
 def attach_signal_excerpts(static: dict[str, Any], files: dict[str, str], delta: dict[str, Any] | None) -> None:
-    """Attach bounded, literal-free source; incremental excerpts contain only added diff lines."""
+    """Attach bounded redacted source; incremental excerpts contain only added diff lines."""
     changed: dict[str, dict[int, str]] = {}
     source_cache: dict[str, tuple[list[str], list[str]]] = {}
     if delta is not None:
@@ -156,10 +177,10 @@ def attach_signal_excerpts(static: dict[str, Any], files: dict[str, str], delta:
         if excluded_model_path(path) or path not in files:
             continue
         line = int(signal.get("line") or 0)
-        # Mask the whole file before selecting lines, so a multiline literal or
-        # comment cannot expose its interior when the excerpt begins midway.
+        # Process the whole file before selecting lines, preserving line numbers
+        # while excluding comments, serialized JSON and known secret literals.
         if path not in source_cache:
-            source_cache[path] = (files[path].splitlines(), mask_strings(strip_comments(files[path])).splitlines())
+            source_cache[path] = (files[path].splitlines(), _mask_json_blobs(redact_secret_literals(strip_comments(files[path]))).splitlines())
         original, source = source_cache[path]
         if delta is None:
             numbered = [(i + 1, source[i]) for i in range(max(0, line - 3), min(len(source), line + 2))]
@@ -171,8 +192,6 @@ def attach_signal_excerpts(static: dict[str, Any], files: dict[str, str], delta:
                               if abs(n - line) <= 2 and 0 < n <= len(source) and original[n - 1] == text)
         excerpt = []
         for number, text in numbered[:5]:
-            # Remove all string literals and comments, so excerpts contain neither
-            # embedded JSON nor credentials even when their names are unfamiliar.
             sanitized = text.strip()[:180]
             if sanitized:
                 excerpt.append(f"{number}: {sanitized}")

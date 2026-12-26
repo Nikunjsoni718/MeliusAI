@@ -114,6 +114,7 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         result = await self.run_v2({"auth.js": code, "data.json": '{"secret":"JSON_CONTENT"}'}, paths=["auth.js", "data.json"], coverage_gaps=[])
         self.assertNotIn(secret, self.prompts[-1])
         self.assertNotIn("JSON_CONTENT", self.prompts[-1])
+
         self.assertNotIn(secret, str(result))
         with self.assertLogs("audit-v2-telemetry", level="INFO") as records:
             audit_engine_v2.log_repository_audit(logging.getLogger("audit-v2-telemetry"), mode="full",
@@ -133,6 +134,34 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("DO_NOT_SEND_UNCHANGED", self.prompts[-1])
         self.assertNotIn(secret, self.prompts[-1])
         self.assertNotIn("JSON_CONTENT", self.prompts[-1])
+
+    async def test_dynamic_token_code_is_not_redacted(self):
+        code = """const jwtSecret = process.env.JWT_SECRET;
+function hashToken(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
+const rawSessionToken = crypto.randomBytes(32).toString('hex');
+const tokenHash = hashToken(rawSessionToken);
+eval(payload);
+db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
+        static = audit_static_analyzer.analyze_repository({"auth.js": code})
+        self.assertNotIn("plaintext_token_storage", {s["rule"] for s in static["signals"]})
+        audit_engine_v2.attach_signal_excerpts(static, {"auth.js": code}, None)
+        excerpt = "\n".join(line for signal in static["signals"] for line in signal.get("excerpt", []))
+        self.assertIn("crypto.randomBytes(32).toString('hex')", excerpt)
+        self.assertIn("hashToken(rawSessionToken)", excerpt)
+        await self.run_v2({"auth.js": code}, paths=["auth.js"], coverage_gaps=[])
+        for text in ("process.env.JWT_SECRET", "crypto.randomBytes(32).toString('hex')", "hashToken(rawSessionToken)"):
+            self.assertIn(text, self.prompts[-1])
+        sanitized = audit_engine_v2._safe_text("const secret = process.env.JWT_SECRET; const sessionToken = crypto.randomBytes(32).toString('hex'); const tokenHash = hashToken(rawSessionToken); const apiKey = 'sk_live_1234567890ABCDEFGHI';")
+        self.assertIn("process.env.JWT_SECRET", sanitized)
+        self.assertIn("crypto.randomBytes(32).toString('hex')", sanitized)
+        self.assertIn("hashToken(rawSessionToken)", sanitized)
+        self.assertNotIn("sk_live_1234567890ABCDEFGHI", sanitized)
+        self.assertIn("const mode = 'oauth'", audit_engine_v2._safe_text("const mode = 'oauth';"))
+        self.assertNotIn("hardcodedPass123", audit_engine_v2._safe_text("config['password'] = 'hardcodedPass123';"))
+        delta = {"files": [{"filename": "auth.js", "patch": "@@ -0,0 +1,6 @@\n" + "\n".join("+" + line for line in code.splitlines())}]}
+        await self.run_v2({"auth.js": code}, paths=["auth.js"], coverage_gaps=[], delta=delta, previous={})
+        self.assertIn("crypto.randomBytes(32).toString('hex')", self.prompts[-1])
+        self.assertIn("hashToken(rawSessionToken)", self.prompts[-1])
 
     async def test_incremental_does_not_send_unchanged_source_or_json(self):
         await self.run_v2({"unchanged.js": "UNCHANGED_PRIVATE_SOURCE", "changed.js": "let x=1"},
@@ -159,7 +188,7 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "_run_repository_verification")
         head = "a" * 40
         state = {"repository": "owner/repo", "branch": "main", "last_verified_commit_sha": head,
-                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.1", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
+                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.2", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
         calls = []
         saves, snapshots = [], []
 

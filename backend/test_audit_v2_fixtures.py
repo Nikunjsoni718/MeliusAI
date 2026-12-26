@@ -13,6 +13,52 @@ def grade(files, strengths=None):
 
 
 class AuditV2Fixtures(unittest.TestCase):
+    def test_local_crypto_helpers_and_plaintext_controls(self):
+        code = """function hashPassword(value) { return crypto.scryptSync(value, salt, 64).toString('hex'); }
+function hashToken(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
+function save(password) {
+  const passwordHash = hashPassword(password);
+  const rawSessionToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashToken(rawSessionToken);
+  db.query('INSERT INTO users (password) VALUES (?)', [passwordHash]);
+  db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);
+}"""
+        self.assertNotIn("plaintext_token_storage", {s["rule"] for s in analyze_repository({"auth.js": code})["signals"]})
+        for hashed in ("crypto.createHash('sha256').update(password).digest('hex')", "crypto.createHmac('sha256', key).update(password).digest('hex')", "crypto.scrypt(password, salt)", "crypto.scryptSync(password, salt, 64)", "crypto.pbkdf2(password, salt, 1000, 32, 'sha256')", "crypto.pbkdf2Sync(password, salt, 1000, 32, 'sha256')", "bcrypt.hash(password, 12)", "bcrypt.hashSync(password, 12)", "argon2.hash(password)"):
+            snippet = f"const passwordHash = {hashed}; db.query('INSERT INTO users (password) VALUES (?)', [passwordHash]);"
+            self.assertNotIn("plaintext_token_storage", {s["rule"] for s in analyze_repository({"auth.js": snippet})["signals"]}, hashed)
+        for bad in (
+            "function hashPassword(x) { return x; } const passwordHash = hashPassword(password); db.query('INSERT INTO users (password) VALUES (?)', [passwordHash]);",
+            "function other() { const passwordHash = crypto.scryptSync(password, salt, 64); } function save(passwordHash) { db.query('INSERT INTO users (password) VALUES (?)', [passwordHash]); }",
+            "function hashPassword(x) { return crypto.scryptSync(x, salt, 64); } function save(password) { function hashPassword(x) { return x; } const passwordHash = hashPassword(password); db.query('INSERT INTO users (password) VALUES (?)', [passwordHash]); }",
+            "function hashPassword(x) { function unused() { return crypto.scryptSync(x, salt, 64); } return x; } const passwordHash = hashPassword(password); db.query('INSERT INTO users (password) VALUES (?)', [passwordHash]);",
+            "const sessionToken = crypto.randomBytes(32); db.query('INSERT INTO sessions (session_token) VALUES (?)', [sessionToken]);",
+        ):
+            self.assertIn("plaintext_token_storage", {s["rule"] for s in analyze_repository({"auth.js": bad})["signals"]})
+
+    def test_clean_express_repository_with_hash_helpers(self):
+        files = {
+            "server.js": "const express = require('express'); const app = express(); const routes = require('./routes'); app.use(routes); app.listen(3000);",
+            "routes.js": "const express = require('express'); const router = express.Router(); const auth = require('./auth'); const logger = require('./logger'); router.post('/login', auth.login); router.get('/account', auth.requireAuth); module.exports = router;",
+            "logger.js": "exports.info = function info(message) { process.stdout.write(message); };",
+            "db.js": "exports.query = function query(sql, params) {};",
+            "auth.js": """const crypto = require('crypto'); const db = require('./db'); const logger = require('./logger');
+function hashPassword(password) { return crypto.scryptSync(password, salt, 64).toString('hex'); }
+function hashToken(token) { return crypto.createHash('sha256').update(token).digest('hex'); }
+exports.login = function login(req, res) {
+  const passwordHash = hashPassword(req.body.password);
+  const rawSessionToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashToken(rawSessionToken);
+  db.query('INSERT INTO users (password) VALUES ($1)', [passwordHash]);
+  db.query('INSERT INTO user_sessions (session_token) VALUES ($1)', [tokenHash]);
+  logger.info('login');
+};
+exports.requireAuth = function requireAuth(req, res, next) { next(); };""",
+        }
+        static, result = grade(files)
+        self.assertNotIn("plaintext_token_storage", {s["rule"] for s in static["signals"]})
+        self.assertGreaterEqual(result["calibration"]["score"], 88)
+
     def test_paraphrased_static_findings_merge_without_losing_symbols(self):
         files = {"routes/userRoutes.js": "const users = require('../users'); users.registerUser(); users.getUserProfile();",
                  "users.js": "exports.lookup = () => {};", "logger.js": "exports.log = x => x;",
