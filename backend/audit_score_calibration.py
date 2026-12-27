@@ -6,7 +6,7 @@ import posixpath
 import re
 from typing import Any
 
-ENGINE_VERSION = "repository-audit-v2.2.3"
+ENGINE_VERSION = "repository-audit-v2.2.4"
 WEIGHTS = {"security": 0.35, "correctness": 0.30, "architecture": 0.20, "readiness": 0.15}
 
 
@@ -43,7 +43,7 @@ def canonical_finding_key(finding: dict[str, Any]) -> tuple[str, str, str]:
     return (str(finding.get("category") or "other").lower(), path, fallback)
 
 
-def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, coverage_complete: bool, security_verified: bool, wiring_verified: bool = False) -> dict[str, Any]:
+def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, coverage_complete: bool, security_verified: bool, wiring_verified: bool = False, clean_receipt_floor: bool = False) -> dict[str, Any]:
     """Apply caps and unique-critical penalties before the existing storage bounds."""
     values = {}
     for name in WEIGHTS:
@@ -52,6 +52,8 @@ def calibrate_score(rubric: dict[str, Any], findings: list[dict[str, Any]], *, c
             raise ValueError(f"Invalid rubric score: {name}")
         values[name] = min(100.0, max(0.0, float(value)))
     weighted = sum(values[key] * weight for key, weight in WEIGHTS.items())
+    if clean_receipt_floor and coverage_complete and not findings:
+        weighted = max(85.0, weighted)
     unique: dict[tuple[str, str, str], dict[str, Any]] = {}
     for finding in findings:
         if not isinstance(finding, dict):

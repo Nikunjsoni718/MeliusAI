@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 import unittest
 import logging
+import re
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -40,9 +41,11 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
         namespace = {"Dict": Dict, "List": List, "Any": Any, "audit_engine_v2": audit_engine_v2,
                      "audit_static_analyzer": audit_static_analyzer, "LLM_AUDIT_SEMAPHORE": asyncio.Semaphore(1),
                      "RepositoryAuditResponseV2": object, "generate_gemini_structured_audit": provider,
-                     "build_audit_report_views": views, "is_non_production_test_path": lambda _: False,
+                     "build_audit_report_views": views, "re": re,
                      "logger": logging.getLogger("audit-v2-test")}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "backend/main.py", "exec"), namespace)
+        path_filters = [item for item in tree.body if isinstance(item, ast.FunctionDef)
+                        and item.name in {"is_non_production_test_path", "finding_references_non_production_test"}]
+        exec(compile(ast.Module(body=[*path_filters, node], type_ignores=[]), "backend/main.py", "exec"), namespace)
         self.run_v2 = namespace["run_repository_audit_v2"]
 
     async def test_full_audit_uses_calibrated_static_findings_and_excludes_json(self):
@@ -183,12 +186,41 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
         self.assertEqual(result["folder_audit"]["coverage_status"], "complete")
         self.assertEqual(result["folder_score"], 98)
 
+    async def test_clean_receipts_fix_score_summary_and_count_drops(self):
+        self.response_data.update(executive_summary="Critical failures must be fixed immediately.",
+            rubric={key: 10 for key in ("security", "correctness", "architecture", "readiness")},
+            findings=[{"file_path": "missing.js", "text": "A critical defect", "severityTier": "critical", "category": "security"},
+                      {"file_path": "tests/server.test.js", "text": "A test fixture problem.", "severityTier": "high"}],
+            strengths=[{"file_path": "./server.js", "text": "Entry module is present."},
+                       {"file_path": "orphan.js", "text": "An unused module."}])
+        files = {"server.js": "const app = 1;", "orphan.js": "const orphan = 1;", "tests/server.test.js": "test()"}
+        result = await self.run_v2(files, paths=list(files), coverage_gaps=[], full_snapshot=True)
+        report = result["folder_audit"]
+        self.assertEqual(report["evaluated_score"], 85)
+        self.assertNotIn("Critical failures", report["executive_summary"])
+        self.assertIn("No verified findings", report["executive_summary"])
+        self.assertEqual(report["audit_calibration"]["dropped_findings_count"], 2)
+        self.assertEqual(report["finding_impacts"]["pros"][0]["file_path"], "server.js")
+        self.assertEqual(report["audit_calibration"]["dropped_strengths_count"], 1)
+        self.assertIn("server.js", self.prompts[-1])
+        self.assertIn("exact file_path", self.systems[-1])
+        with self.assertLogs("audit-drop-counts", level="INFO") as records:
+            audit_engine_v2.log_repository_audit(logging.getLogger("audit-drop-counts"), mode="full",
+                internal_score=85, published_score=85, cap_triggered=None, coverage_status="complete", static_signals_count=0,
+                latency_ms=1, dropped_findings_count=1, dropped_strengths_count=1)
+        self.assertIn('"dropped_findings_count":1', records.output[0])
+        self.assertIn('"dropped_strengths_count":1', records.output[0])
+
     async def test_same_head_old_version_runs_once_then_uses_cache(self):
+        self.response_data["findings"] = [{"file_path": "missing.js", "text": "Missing receipt", "severityTier": "high", "category": "other"}]
+        self.response_data["strengths"] = [{"file_path": "missing.js", "text": "Missing strength receipt"}]
         tree = ast.parse(Path("backend/main.py").read_text(encoding="utf-8"))
         node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "_run_repository_verification")
         head = "a" * 40
+        remote_head = {"sha": head}
         state = {"repository": "owner/repo", "branch": "main", "last_verified_commit_sha": head,
-                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.2", "finding_impacts": {"pros": [], "cons": [], "recommendations": []}}}
+                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.3", "executive_summary": "STALE_SUMMARY",
+                     "finding_impacts": {"pros": ["STALE_PROS"], "cons": ["STALE_CONS"], "recommendations": ["STALE_RECOMMENDATIONS"]}}}
         calls = []
         saves, snapshots = [], []
 
@@ -201,24 +233,32 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
 
         class Reader:
             def __init__(self, *_): pass
-            async def commit(self, *_): return {"sha": head}
+            async def commit(self, *_): return {"sha": remote_head["sha"]}
 
         class HTTP:
             async def __aenter__(self): return self
             async def __aexit__(self, *_): pass
 
         async def get_state(*_): return state
-        async def snapshot(*_): return {"files": {"app.js": "let x = 1"}, "paths": ["app.js"], "coverage_gaps": []}
+        async def snapshot(*_):
+            files = {"app.js": "// " + "a" * 110000 + "\nconst freshSnapshot = 'FRESH_HEAD_CODE';",
+                     "later.js": "const later = 'SECOND_HEAD_FILE';", "tests/app.test.js": "const testProof = 'TEST_HEAD_FILE';",
+                     "data.json": '{"private":"JSON_ONLY"}'}
+            return {"files": files, "paths": list(files), "coverage_gaps": []}
         async def save(*_, **kwargs):
             saves.append(kwargs)
-            self.assertEqual(kwargs["audit_kind"], "baseline")
-            return {"id": "diff", "files": [], "total_insertions": 0, "total_deletions": 0}
+            if kwargs["audit_kind"] == "baseline":
+                return {"id": "diff", "files": [{"filename": "app.js", "patch": "+STALE_DIFF"}], "total_insertions": 1, "total_deletions": 0}
+            return {"id": "diff-new", "files": [{"filename": "later.js", "patch": "+const later = 'DIFF_ONLY_NEW';"}], "total_insertions": 1, "total_deletions": 0}
+        async def calculate(*_, **__): return object()
         async def finalize(_service, _state, _id, report):
             state["previous_verified_report"] = report
+            state["last_verified_commit_sha"] = remote_head["sha"]
             return report
         async def v2(_files, **kwargs):
             calls.append(kwargs)
-            return {"folder_audit": {"evaluated_score": 75, "engine_version": audit_engine_v2.ENGINE_VERSION}}
+            self.run_v2.__globals__["is_non_production_test_path"] = lambda path: path.startswith("tests/")
+            return await self.run_v2(_files, **kwargs)
         async def async_value(value): return value
         async def run_thread(fn): return fn()
         async def no_op(*_, **__): return []
@@ -226,7 +266,7 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
             snapshots.append(True)
             return []
         diffs = SimpleNamespace(get_repository_state=get_state, GitHubReader=Reader, validate_sha=lambda sha: sha,
-                                load_analysis_snapshot=snapshot, CumulativeDiff=lambda *x: x,
+                                load_analysis_snapshot=snapshot, CumulativeDiff=lambda *x: x, calculate_cumulative_diff=calculate,
                                 save_workspace_diff=save, finalize_verified_audit=finalize, DiffServiceError=RuntimeError)
         namespace = {"AuditRequest": object, "Request": object, "audit_engine_v2": audit_engine_v2,
                      "time": time, "asyncio": asyncio, "PROJECT_AUDIT_SEMAPHORE": asyncio.Semaphore(1),
@@ -236,7 +276,7 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
                      "github_diffs": diffs, "httpx": SimpleNamespace(AsyncClient=HTTP),
                      "get_request_github_access_token": lambda _: async_value("token"),
                      "is_trackable_github_asset": lambda _: True, "run_repository_audit_v2": v2,
-                     "build_verified_repository_report": lambda report: {"score": 75, "delta_summary": "done", "engine_version": report["engine_version"]},
+                     "build_verified_repository_report": lambda report: {"score": report["evaluated_score"], "delta_summary": "done", "engine_version": report["engine_version"], "audit_calibration": report["audit_calibration"]},
                      "_repository_audit_response": lambda report, **kwargs: {"report": report, **kwargs},
                      "_record_completed_repository_audit_notification": no_op, "persist_folder_audit_snapshots": record_snapshot,
                      "logger": logging.getLogger("audit-v2-test"), "HTTPException": RuntimeError}
@@ -244,14 +284,32 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
         run = namespace["_run_repository_verification"]
         payload = SimpleNamespace(folder_id="folder", user_id="owner")
         with mock.patch.dict("os.environ", {"AUDIT_ENGINE_V2_ENABLED": "true"}):
-            first = await run(payload, object(), "owner")
-            second = await run(payload, object(), "owner")
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(len(saves), 1)
-        self.assertEqual(len(snapshots), 1)
-        self.assertEqual(calls[0]["delta"]["files"], [])
+            with self.assertLogs("audit-v2-test", level="INFO") as records:
+                first = await run(payload, object(), "owner")
+                second = await run(payload, object(), "owner")
+                remote_head["sha"] = "b" * 40
+                third = await run(payload, object(), "owner")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([save["audit_kind"] for save in saves], ["baseline", "incremental"])
+        self.assertEqual(len(snapshots), 2)
+        self.assertIsNone(calls[0]["delta"])
+        self.assertIsNone(calls[0]["previous"])
+        self.assertTrue(calls[0]["full_snapshot"])
+        self.assertIn("FRESH_HEAD_CODE", self.prompts[0])
+        self.assertIn("SECOND_HEAD_FILE", self.prompts[0])
+        self.assertIn("TEST_HEAD_FILE", self.prompts[0])
+        for stale in ("STALE_SUMMARY", "STALE_PROS", "STALE_CONS", "STALE_RECOMMENDATIONS", "STALE_DIFF", "JSON_ONLY", "Previous summary:"):
+            self.assertNotIn(stale, self.prompts[0])
+        refresh_log = next(line for line in records.output if '"audit_mode":"version_refresh"' in line)
+        self.assertIn('"dropped_findings_count":1', refresh_log)
+        self.assertIn('"dropped_strengths_count":1', refresh_log)
+        self.assertFalse(calls[1]["full_snapshot"])
+        self.assertIn("DIFF_ONLY_NEW", self.prompts[1])
+        for unchanged in ("FRESH_HEAD_CODE", "SECOND_HEAD_FILE", "TEST_HEAD_FILE", "JSON_ONLY"):
+            self.assertNotIn(unchanged, self.prompts[1])
         self.assertFalse(first["no_changes"])
         self.assertTrue(second["no_changes"])
+        self.assertFalse(third["no_changes"])
 
 
 if __name__ == "__main__":

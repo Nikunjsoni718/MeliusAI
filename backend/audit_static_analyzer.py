@@ -391,6 +391,7 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
             resolved = _resolve(config_path, "./" + config["main"].lstrip("./"), paths)
             if resolved in clean:
                 entrypoints.add(resolved)
+    declared_entrypoints = entrypoints.copy()
     if not entrypoints:
         entrypoints = {path for path in source_paths if posixpath.basename(path).lower() in {"server.js", "server.ts", "app.js", "app.ts", "index.js", "index.ts"}}
     if any("routes" in path.lower().split("/") for path in source_paths):
@@ -453,7 +454,14 @@ def analyze_repository(files: dict[str, str], *, coverage_gaps: list[str] | None
                 for match in re.finditer(r"\bconsole\.(?:error|log)\s*\(", mask_strings(code)):
                     symbol = match.group().split("(", 1)[0].strip()
                     add(path, "logging_bypassed", "medium", match.start(), f"The error handler uses {symbol} while the custom logger is not imported.", "maintainability", symbol)
+    # Package roots and their src/ convention can be launched directly. A
+    # nested index.js elsewhere still needs an import, a manifest, or boot evidence.
+    package_dirs = {""} | {posixpath.dirname(p) for p in configurations if posixpath.basename(p).lower() == "package.json"}
+    root_dirs = package_dirs | {posixpath.join(p, "src") for p in package_dirs}
+    conventional_names = {"server.js", "server.ts", "app.js", "app.ts", "index.js", "index.ts", "main.py"}
+    conventional = {p for p in paths if posixpath.dirname(p) in root_dirs and posixpath.basename(p).lower() in conventional_names}
     return {"signals": signals, "coverage_gaps": sorted(set(gaps)), "coverage_complete": not gaps,
+            "active_entrypoints": sorted(declared_entrypoints | roots | conventional),
             "wiring_verified": wiring_verified, "security_verified": security_verified,
             "imported_files": sorted(path for path, count in incoming.items() if count),
             "unreferenced_files": unreferenced,

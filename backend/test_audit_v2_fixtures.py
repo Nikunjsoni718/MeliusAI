@@ -13,6 +13,36 @@ def grade(files, strengths=None):
 
 
 class AuditV2Fixtures(unittest.TestCase):
+    def test_entrypoint_strengths_survive_and_orphan_does_not(self):
+        files = {"package.json": '{"main":"src/bootstrap.js"}',
+                 "server.js": "const app = 1;", "src/bootstrap.js": "const boot = 1;", "orphan.js": "const orphan = 1;",
+                 "unused/index.js": "exports.helper = () => 1;"}
+        static = analyze_repository(files)
+        model = {"rubric": RUBRIC, "findings": [], "strengths": [
+            {"file_path": "./server.js", "text": "Server entrypoint."},
+            {"file_path": "src/bootstrap.js", "text": "Configured entrypoint."},
+            {"file_path": "orphan.js", "text": "Dead module."},
+            {"file_path": "unused/index.js", "text": "Unused directory index."}]}
+        result = finalize_report(model, static, set(files))
+        self.assertEqual([s["text"] for s in result["strengths"]], ["Server entrypoint.", "Configured entrypoint."])
+        self.assertEqual(result["calibration"]["dropped_strengths_count"], 2)
+        model["findings"] = [{"file_path": "server.js", "text": "A critical defect", "severityTier": "critical", "category": "security"}]
+        result = finalize_report(model, static, set(files))
+        self.assertNotIn("Server entrypoint.", [s["text"] for s in result["strengths"]])
+
+    def test_clean_receipt_floor_respects_evidence_and_caps(self):
+        low_rubric = {key: 20 for key in RUBRIC}
+        model = {"rubric": low_rubric, "strengths": [], "findings": [{"file_path": "missing.js", "text": "Unverified", "severityTier": "high"}]}
+        static = {"signals": [], "coverage_complete": True, "security_verified": False, "wiring_verified": False}
+        clean = finalize_report(model, static, {"server.js"})
+        self.assertEqual(clean["calibration"]["score"], 85)
+        self.assertEqual(clean["calibration"]["dropped_findings_count"], 1)
+        self.assertEqual(clean["calibration"]["cap"], 92)
+        partial = finalize_report(model, {**static, "coverage_complete": False}, {"server.js"})
+        self.assertEqual(partial["calibration"]["score"], 20)
+        candidate = finalize_report(model, {**static, "signals": [{"confidence": "candidate"}]}, {"server.js"})
+        self.assertEqual(candidate["calibration"]["score"], 20)
+
     def test_local_crypto_helpers_and_plaintext_controls(self):
         code = """function hashPassword(value) { return crypto.scryptSync(value, salt, 64).toString('hex'); }
 function hashToken(value) { return crypto.createHash('sha256').update(value).digest('hex'); }

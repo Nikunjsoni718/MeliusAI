@@ -5,7 +5,8 @@ import re
 import os
 import json
 import logging
-from typing import Any
+import posixpath
+from typing import Any, Callable
 
 try:
     from .audit_score_calibration import ENGINE_VERSION, calibrate_score, canonical_finding_key
@@ -25,6 +26,7 @@ def engine_v2_enabled() -> bool:
 def log_repository_audit(logger: logging.Logger, *, mode: str, internal_score: int | None,
                          published_score: int | None, cap_triggered: int | None,
                          coverage_status: str, static_signals_count: int, latency_ms: int,
+                         dropped_findings_count: int = 0, dropped_strengths_count: int = 0,
                          engine_version: str = ENGINE_VERSION) -> None:
     """Emit only bounded telemetry, excluding repository content and secrets."""
     if mode not in {"full", "incremental", "version_refresh", "cache_hit"}:
@@ -34,7 +36,9 @@ def log_repository_audit(logger: logging.Logger, *, mode: str, internal_score: i
     logger.info(json.dumps({"engine_version": engine_version, "audit_mode": mode,
         "internal_score": internal_score, "published_score": published_score,
         "cap_triggered": cap_triggered, "coverage_status": coverage_status,
-        "static_signals_count": max(0, int(static_signals_count)), "latency_ms": max(0, int(latency_ms))}, separators=(",", ":")))
+        "static_signals_count": max(0, int(static_signals_count)), "latency_ms": max(0, int(latency_ms)),
+        "dropped_findings_count": max(0, int(dropped_findings_count)),
+        "dropped_strengths_count": max(0, int(dropped_strengths_count))}, separators=(",", ":")))
 
 
 def excluded_model_path(path: str) -> bool:
@@ -42,7 +46,7 @@ def excluded_model_path(path: str) -> bool:
     return name.endswith(".json") or name in EXCLUDED_NAMES
 
 
-def _safe_text(value: Any, limit: int = 1200) -> str:
+def _safe_text(value: Any, limit: int | None = 1200) -> str:
     if not isinstance(value, str):
         return ""
     # Redact matched credential literals before any source is sent to the model.
@@ -121,7 +125,7 @@ def guard_model_prompt(prompt: str, logger: logging.Logger) -> str:
         cleaned.append(line)
         index += 1
     filtered = "".join(cleaned)
-    sanitized = _safe_text(filtered, len(filtered) * 32 + 1)
+    sanitized = _safe_text(filtered, None)
     if stripped or sanitized != filtered or "[structured data omitted]" in filtered or "[JSON file omitted]" in filtered:
         logger.warning("audit_v2.prompt_guard removed JSON or sensitive structured content")
     return sanitized
@@ -234,6 +238,12 @@ def build_incremental_prompt(delta: dict[str, Any], previous: dict[str, Any], st
             lines.append(f"Changed file: {_safe_text(path, 300)}\n{_safe_text(patch, 12000)}")
     if omitted_json:
         lines.append("[JSON file omitted]")
+    lines.extend(build_static_signal_context(static))
+    return "\n".join(lines)
+
+
+def build_static_signal_context(static: dict[str, Any]) -> list[str]:
+    lines = []
     for signal in static.get("signals", [])[:100]:
         if isinstance(signal, dict) and not excluded_model_path(str(signal.get("file_path") or "")):
             lines.append(f"Static signal ({_safe_text(signal.get('severityTier'), 16)}, {_safe_text(signal.get('confidence'), 16)}, rule={_safe_text(signal.get('rule'), 80)}, symbol={_safe_text(signal.get('symbol'), 80)}): {_safe_text(signal.get('file_path'), 300)}:{int(signal.get('line') or 0)} — {_safe_text(signal.get('text'), 500)}")
@@ -242,7 +252,7 @@ def build_incremental_prompt(delta: dict[str, Any], previous: dict[str, Any], st
                 lines.extend("  " + _safe_text(str(line), 220) for line in excerpt[:5])
     if static.get("coverage_gaps"):
         lines.append("Static analysis has incomplete coverage; do not assume missing evidence proves safety.")
-    return "\n".join(lines)
+    return lines
 
 
 def static_remediation(finding: dict[str, Any]) -> str:
@@ -266,24 +276,38 @@ def static_remediation(finding: dict[str, Any]) -> str:
     return fixes.get(rule, f"Review and correct the reported issue in {path}.")
 
 
-def finalize_report(model: dict[str, Any], static: dict[str, Any], valid_paths: set[str]) -> dict[str, Any]:
+def _receipt_path(value: Any) -> str:
+    path = str(value or "").replace("\\", "/").strip()
+    return posixpath.normpath(path) if path else ""
+
+
+def finalize_report(model: dict[str, Any], static: dict[str, Any], valid_paths: set[str], *,
+                    exclude_finding: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
     """Validate model paths and merge confirmed critical static signals."""
-    allowed = {p.replace("\\", "/") for p in valid_paths if not excluded_model_path(p)}
+    allowed = {_receipt_path(p) for p in valid_paths if not excluded_model_path(p)}
     findings: list[dict[str, Any]] = []
+    dropped_findings = 0
     known: dict[tuple[str, str, str], dict[str, Any]] = {}
     rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
     for item in model.get("findings", []):
         if not isinstance(item, dict):
+            dropped_findings += 1
             continue
-        path = str(item.get("file_path") or "").replace("\\", "/").strip()
-        if path not in allowed:
+        path = _receipt_path(item.get("file_path"))
+        if path not in allowed or not str(item.get("text") or "").strip():
+            dropped_findings += 1
             continue
         normalized = dict(item)
+        normalized["file_path"] = path
+        if exclude_finding and exclude_finding(normalized):
+            dropped_findings += 1
+            continue
         tier = str(item.get("severityTier") or item.get("severity") or "medium").lower()
         tier = {"warning": "medium", "optimization": "low"}.get(tier, tier)
         normalized["severityTier"] = tier if tier in {"critical", "high", "medium", "low"} else "medium"
         key = canonical_finding_key(normalized)
         if key in known:
+            dropped_findings += 1
             if rank[normalized["severityTier"]] > rank[known[key]["severityTier"]]:
                 known[key].update(normalized)
         else:
@@ -292,7 +316,7 @@ def finalize_report(model: dict[str, Any], static: dict[str, Any], valid_paths: 
     for signal in static.get("signals", []):
         if not isinstance(signal, dict) or signal.get("confidence") != "confirmed" or signal.get("severityTier") not in {"critical", "high", "medium"}:
             continue
-        if signal.get("file_path") not in allowed:
+        if signal.get("file_path") not in allowed or (exclude_finding and exclude_finding(signal)):
             continue
         key = canonical_finding_key(signal)
         existing = known.get(key)
@@ -329,16 +353,26 @@ def finalize_report(model: dict[str, Any], static: dict[str, Any], valid_paths: 
         findings.append(finding)
         known[key] = findings[-1]
     strengths = []
-    dead = set(static.get("unreferenced_files", []))
+    dead = set(static.get("unreferenced_files", [])) - set(static.get("active_entrypoints", []))
     bad_paths = {str(f.get("file_path")) for f in findings if str(f.get("severityTier", "")).lower() in {"critical", "high"}}
+    dropped_strengths = 0
+    seen_texts: set[str] = set()
     for item in model.get("strengths", []):
         if not isinstance(item, dict):
+            dropped_strengths += 1
             continue
-        path = str(item.get("file_path") or "").replace("\\", "/")
-        if path in allowed and path not in dead and path not in bad_paths and item.get("text"):
-            strengths.append({"text": str(item["text"])})
+        path = _receipt_path(item.get("file_path"))
+        text = str(item.get("text") or "").strip()
+        if path not in allowed or path in dead or path in bad_paths or not text or text in seen_texts or len(strengths) >= 5:
+            dropped_strengths += 1
+            continue
+        strengths.append({"text": text, "file_path": path})
+        seen_texts.add(text)
+    clean_receipts = not findings and not static.get("signals", []) and static.get("coverage_complete") is True
     result = calibrate_score(model.get("rubric") or {}, findings,
         coverage_complete=static.get("coverage_complete") is True,
         security_verified=static.get("security_verified") is True,
-        wiring_verified=static.get("wiring_verified") is True)
-    return {"findings": findings, "strengths": strengths[:5], "calibration": result, "engine_version": ENGINE_VERSION}
+        wiring_verified=static.get("wiring_verified") is True, clean_receipt_floor=clean_receipts)
+    result.update(dropped_findings_count=dropped_findings, dropped_strengths_count=dropped_strengths)
+    return {"findings": findings, "strengths": strengths, "calibration": result,
+            "clean_receipts": clean_receipts, "engine_version": ENGINE_VERSION}
