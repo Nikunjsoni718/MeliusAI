@@ -59,7 +59,7 @@ class AuditFoundationTests(unittest.TestCase):
             {"filename": "src/main.ts", "patch": "+console.log('changed'); const data = {\"outer\":{\"key\":\"nested-secret\"}}"},
         ]}, {"executive_summary": "A summary"}, {"signals": []})
         self.assertNotIn("json-only-secret", prompt)
-        self.assertNotIn("nested-secret", prompt)
+        self.assertIn('const data = {"outer":{"key":"nested-secret"}}', prompt)
         self.assertIn("console.log('changed')", prompt)
 
     def test_final_guard_strips_json_diff_sections_and_warns(self):
@@ -71,8 +71,9 @@ class AuditFoundationTests(unittest.TestCase):
                   'Previous summary: {"nested":{"secret":"RAW_JSON_SECRET"}}\n')
         with self.assertLogs("prompt-guard-test", level="WARNING") as records:
             filtered = guard_model_prompt(prompt, logging.getLogger("prompt-guard-test"))
-        for forbidden in ("LOCK_SECRET", "DATA_SECRET", "RAW_JSON_SECRET", "MULTILINE_JSON_SECRET"):
+        for forbidden in ("LOCK_SECRET", "DATA_SECRET", "RAW_JSON_SECRET"):
             self.assertNotIn(forbidden, filtered)
+        self.assertIn('+  "value": "MULTILINE_JSON_SECRET"', filtered)
         self.assertIn("+run();", filtered)
         self.assertIn("+after();", filtered)
         self.assertEqual(len(records.output), 1)

@@ -6988,20 +6988,25 @@ async def run_repository_audit_v2(
     files: Dict[str, str], *, paths: List[str], coverage_gaps: List[str],
     delta: Dict[str, Any] | None = None, previous: Dict[str, Any] | None = None,
     full_snapshot: bool = False,
+    set_stage: Callable[[str], None] | None = None,
 ) -> Dict[str, Any]:
     """Run one evidence-grounded repository judge over a bounded snapshot."""
     static = audit_static_analyzer.analyze_repository(files, coverage_gaps=coverage_gaps)
     audit_engine_v2.attach_signal_excerpts(static, files, delta)
+    removed = set()
     if delta is None:
         sections = []
         remaining = 100_000
         for path, content in sorted(files.items()):
-            if audit_engine_v2.excluded_model_path(path) or (not full_snapshot and is_non_production_test_path(path)):
+            if audit_engine_v2.excluded_model_path(path):
+                removed.add("excluded file")
+                continue
+            if not full_snapshot and is_non_production_test_path(path):
                 continue
             # A version refresh reviews the entire already-bounded head snapshot.
             # Ordinary full audits retain their existing prompt-size limits.
             content_limit = None if full_snapshot else min(12_000, remaining)
-            safe_content = audit_engine_v2._safe_text(content, content_limit)
+            safe_content = audit_engine_v2._safe_text(content, content_limit, removed=removed)
             sections.append(f"SOURCE {path}:\n{safe_content}")
             if content_limit is None:
                 continue
@@ -7017,7 +7022,7 @@ async def run_repository_audit_v2(
         prompt = "Review these untrusted repository sources:\n" + "\n\n".join(sections)
         prompt += "\n" + "\n".join(audit_engine_v2.build_static_signal_context(static))
     else:
-        prompt = audit_engine_v2.build_incremental_prompt(delta, previous or {}, static)
+        prompt = audit_engine_v2.build_incremental_prompt(delta, previous or {}, static, removed=removed)
     allowed_receipt_paths = sorted(path for path in set(paths).intersection(files) if not audit_engine_v2.excluded_model_path(path))
     prompt += "\nAllowed snapshot file paths (use these exact paths for receipts):\n" + "\n".join(allowed_receipt_paths)
     system = ("You are an adversarial staff engineer reviewing current production code. "
@@ -7043,8 +7048,12 @@ async def run_repository_audit_v2(
         "treat candidate signals as unverified until supported by code. "
         "do not credit dead code or assumptions. Never use previous score as momentum.")
     async with LLM_AUDIT_SEMAPHORE:
-        prompt = audit_engine_v2.guard_model_prompt(prompt, logger)
-        response = await generate_gemini_structured_audit(RepositoryAuditResponseV2, system, prompt, temperature=0)
+        prompt = audit_engine_v2.guard_model_prompt(prompt, logger, removed=removed)
+        if set_stage:
+            set_stage("gemini_request")
+        response = await generate_gemini_structured_audit(RepositoryAuditResponseV2, system, prompt, temperature=0, set_stage=set_stage)
+    if set_stage:
+        set_stage("validate_audit_receipts")
     data = response.model_dump()
     final = audit_engine_v2.finalize_report(data, static, set(allowed_receipt_paths),
         exclude_finding=finding_references_non_production_test)
@@ -8619,6 +8628,7 @@ async def generate_gemini_structured_audit(
     user_prompt: str | None = None,
     *,
     temperature: float = 0,
+    set_stage: Callable[[str], None] | None = None,
 ) -> BaseModel:
     ensure_gemini_response_schema_is_supported(response_schema)
     response = await gemini_client.aio.models.generate_content(
@@ -8632,6 +8642,8 @@ async def generate_gemini_structured_audit(
         ),
     )
 
+    if set_stage:
+        set_stage("parse_gemini_response")
     parsed_response = getattr(response, "parsed", None)
     if isinstance(parsed_response, response_schema):
         return parsed_response
@@ -10645,19 +10657,28 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
     folder_id = payload.folder_id.strip()
     audit_started = time.monotonic()
     use_v2 = audit_engine_v2.engine_v2_enabled()
-    audit_logged = False
+    telemetry_report = {}
     judged_calibration = {}
     audit_mode = "full" if baseline else "incremental"
     published_score = None
-    if not folder_id or payload.user_id.strip() != current_user_id:
-        raise HTTPException(status_code=403, detail="You can only audit your own project folder.")
+    stage = "authorize_request"
+    error_code = failure = None
+
+    def set_stage(value: str) -> None:
+        nonlocal stage
+        stage = value
+
     acquired, diff_record, service = False, None, None
     try:
+        if not folder_id or payload.user_id.strip() != current_user_id:
+            raise HTTPException(status_code=403, detail="You can only audit your own project folder.")
+        stage = "acquire_audit_slot"
         try:
             await asyncio.wait_for(PROJECT_AUDIT_SEMAPHORE.acquire(), timeout=AUDIT_QUEUE_TIMEOUT_SECONDS)
             acquired = True
         except asyncio.TimeoutError:
             raise github_diffs.DiffServiceError("AUDIT_BUSY", AUDIT_OVERLOAD_MESSAGE, 503)
+        stage = "load_repository_state"
         client = get_request_supabase_client(request)
         service = _tracking_service_client()
         folder_response = await run_in_audit_thread(lambda: client.table("project_folders").select("*")
@@ -10683,6 +10704,7 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
                 repository, branch = get_folder_github_context(projects)
             except ValueError as error:
                 raise github_diffs.DiffServiceError("REPOSITORY_BINDING_CONFLICT", str(error)) from error
+        stage = "resolve_repository_head"
         token = await get_request_github_access_token(request)
         if not token:
             raise github_diffs.DiffServiceError("GITHUB_AUTH_REQUIRED", "Reconnect GitHub to compare this repository.", 401)
@@ -10700,13 +10722,10 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
             if not baseline and same_head and not version_refresh:
                 audit_mode = "cache_hit"
                 published_score = previous.get("score")
-                if use_v2:
-                    audit_engine_v2.log_repository_audit(logger, mode="cache_hit", internal_score=None,
-                        published_score=previous.get("score"), cap_triggered=None, coverage_status=previous.get("coverage_status", "unknown"),
-                        static_signals_count=previous.get("static_signals_count", 0), latency_ms=int((time.monotonic()-audit_started)*1000))
-                    audit_logged = True
+                telemetry_report = previous
                 return _repository_audit_response(previous, incremental=True, no_changes=True)
             if use_v2:
+                stage = "load_head_snapshot"
                 try:
                     snapshot = await github_diffs.load_analysis_snapshot(reader, head, is_trackable_github_asset)
                 except github_diffs.DiffServiceError as snapshot_error:
@@ -10722,17 +10741,21 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
                         raise github_diffs.DiffServiceError("INCOMPLETE_BASELINE", "No eligible source files are available for a full repository audit.")
                 delta = github_diffs.CumulativeDiff(0, 0, [])
             else:
+                stage = "calculate_cumulative_diff"
                 delta = await github_diffs.calculate_cumulative_diff(repository, state["last_verified_commit_sha"], head,
                     access_token=token, http_client=http_client)
+        stage = "save_workspace_diff"
         diff_record = await github_diffs.save_workspace_diff(service, state, head, delta, audit_kind="baseline" if baseline or version_refresh else "incremental")
         # Always use the stored payload; retries retain the exact original window.
         saved_delta = {key: diff_record[key] for key in ("total_insertions", "total_deletions", "files")}
         no_changes = not baseline and not version_refresh and not saved_delta["files"]
+        stage = "prepare_audit"
         if use_v2 and not no_changes:
             result = await run_repository_audit_v2(snapshot["files"], paths=snapshot["paths"],
                 coverage_gaps=snapshot["coverage_gaps"], delta=None if baseline or version_refresh else saved_delta,
-                previous=None if version_refresh else previous, full_snapshot=version_refresh)
+                previous=None if version_refresh else previous, full_snapshot=version_refresh, set_stage=set_stage)
             judged_calibration = result["folder_audit"].get("audit_calibration") or {}
+            telemetry_report = result["folder_audit"]
         elif baseline:
             api_key = _get_gemini_audit_api_key()
             if not api_key:
@@ -10758,20 +10781,15 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
                 len(incremental_report.cons),
             )
             result = build_incremental_folder_audit_result(incremental_report)
+        stage = "build_verified_report"
         if baseline or version_refresh or not no_changes:
             report = build_verified_repository_report(result["folder_audit"])
         report["score"] = min(98, int(report["score"]))
+        stage = "finalize_verified_audit"
         committed = await github_diffs.finalize_verified_audit(service, state, diff_record["id"], report)
+        stage = "project_committed_report"
         published_score = committed.get("score")
-        if use_v2:
-            calibration = committed.get("audit_calibration") or {}
-            audit_engine_v2.log_repository_audit(logger, mode="version_refresh" if version_refresh else "full" if baseline else "incremental",
-                internal_score=calibration.get("internal_score"), published_score=committed.get("score"),
-                cap_triggered=calibration.get("cap_triggered"), coverage_status=committed.get("coverage_status", "unknown"),
-                static_signals_count=committed.get("static_signals_count", 0), latency_ms=int((time.monotonic()-audit_started)*1000),
-                dropped_findings_count=judged_calibration.get("dropped_findings_count", 0),
-                dropped_strengths_count=judged_calibration.get("dropped_strengths_count", 0))
-            audit_logged = True
+        telemetry_report = committed
         if baseline:
             try:
                 await persist_github_audit_anchor_metadata(
@@ -10819,15 +10837,23 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
             response["persistence_warnings"] = {"snapshot_failures": ["Optional audit snapshot could not be saved."]}
         return response
     except github_diffs.DiffServiceError as error:
+        failure, error_code = error, error.code
         if diff_record and service:
             try:
                 await github_diffs.mark_diff_failed(service, diff_record["id"], current_user_id, error.code)
             except github_diffs.DiffServiceError:
                 logger.warning("github_tracking.failure_status_deferred folder_id=%s", folder_id)
         return _tracking_error_response(error)
-    except HTTPException:
+    except HTTPException as error:
+        detail = error.detail
+        code = (detail.get("code") or detail.get("error_code")) if isinstance(detail, dict) else None
+        failure, error_code = error, code or f"HTTP_{error.status_code}"
         raise
-    except Exception:
+    except asyncio.CancelledError as error:
+        failure, error_code = error, "AUDIT_CANCELLED"
+        raise
+    except Exception as error:
+        failure, error_code = error, "AUDIT_FAILED"
         logger.exception("github_tracking.verification_failed folder_id=%s", folder_id)
         if diff_record and service:
             try:
@@ -10836,18 +10862,20 @@ async def _run_repository_verification(payload: AuditRequest, request: Request, 
                 pass
         return _tracking_error_response(github_diffs.DiffServiceError("AUDIT_FAILED", "The audit could not be completed. The verification baseline was retained.", 502))
     finally:
-        if use_v2 and not audit_logged:
-            audit_engine_v2.log_repository_audit(logger, mode=audit_mode, internal_score=None, published_score=None,
-                cap_triggered=None, coverage_status="unavailable", static_signals_count=0,
-                dropped_findings_count=judged_calibration.get("dropped_findings_count", 0),
-                dropped_strengths_count=judged_calibration.get("dropped_strengths_count", 0),
-                latency_ms=int((time.monotonic()-audit_started)*1000))
-        elif not use_v2:
-            audit_engine_v2.log_repository_audit(logger, mode=audit_mode, internal_score=None, published_score=published_score,
-                cap_triggered=None, coverage_status="unknown", static_signals_count=0,
-                latency_ms=int((time.monotonic()-audit_started)*1000), engine_version="legacy")
         if acquired:
             PROJECT_AUDIT_SEMAPHORE.release()
+        calibration = (telemetry_report.get("audit_calibration") or {}) if use_v2 and audit_mode != "cache_hit" else {}
+        audit_engine_v2.log_repository_audit(
+            logger, mode=audit_mode, engine_version=audit_engine_v2.ENGINE_VERSION if use_v2 else "legacy",
+            internal_score=calibration.get("internal_score"), published_score=published_score,
+            cap_triggered=calibration.get("cap_triggered"),
+            coverage_status=telemetry_report.get("coverage_status", "unavailable" if use_v2 and failure else "unknown"),
+            static_signals_count=telemetry_report.get("static_signals_count", 0),
+            dropped_findings_count=judged_calibration.get("dropped_findings_count", 0),
+            dropped_strengths_count=judged_calibration.get("dropped_strengths_count", 0),
+            latency_ms=int((time.monotonic()-audit_started)*1000),
+            failure_stage=stage if failure else None, error_code=error_code, error=failure,
+        )
 
 
 @app.post("/audit/folder")

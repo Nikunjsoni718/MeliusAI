@@ -4,13 +4,17 @@ import asyncio
 from pathlib import Path
 import unittest
 import logging
+import json
+import os
 import re
+import subprocess
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 from unittest import mock
 
-from backend import audit_engine_v2, audit_static_analyzer
+import httpx
+from backend import audit_engine_v2, audit_static_analyzer, github_diff_service
 
 
 class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
@@ -38,7 +42,7 @@ class V2ExecutionTests(unittest.IsolatedAsyncioTestCase):
                     "finding_impacts": {"pros": pros, "cons": cons, "recommendations": directives},
                     "full_finding_impacts": {"pros": pros, "cons": cons, "recommendations": directives}}
 
-        namespace = {"Dict": Dict, "List": List, "Any": Any, "audit_engine_v2": audit_engine_v2,
+        namespace = {"Dict": Dict, "List": List, "Any": Any, "Callable": Callable, "audit_engine_v2": audit_engine_v2,
                      "audit_static_analyzer": audit_static_analyzer, "LLM_AUDIT_SEMAPHORE": asyncio.Semaphore(1),
                      "RepositoryAuditResponseV2": object, "generate_gemini_structured_audit": provider,
                      "build_audit_report_views": views, "re": re,
@@ -211,14 +215,14 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
         self.assertIn('"dropped_findings_count":1', records.output[0])
         self.assertIn('"dropped_strengths_count":1', records.output[0])
 
-    async def test_same_head_old_version_runs_once_then_uses_cache(self):
+    def refresh_workflow(self, finalize_rpc=None):
         self.response_data["findings"] = [{"file_path": "missing.js", "text": "Missing receipt", "severityTier": "high", "category": "other"}]
         self.response_data["strengths"] = [{"file_path": "missing.js", "text": "Missing strength receipt"}]
         tree = ast.parse(Path("backend/main.py").read_text(encoding="utf-8"))
         node = next(item for item in tree.body if isinstance(item, ast.AsyncFunctionDef) and item.name == "_run_repository_verification")
         head = "a" * 40
         remote_head = {"sha": head}
-        state = {"repository": "owner/repo", "branch": "main", "last_verified_commit_sha": head,
+        state = {"repository": "owner/repo", "user_id": "owner", "baseline_version": 2, "branch": "main", "last_verified_commit_sha": head,
                  "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.3", "executive_summary": "STALE_SUMMARY",
                      "finding_impacts": {"pros": ["STALE_PROS"], "cons": ["STALE_CONS"], "recommendations": ["STALE_RECOMMENDATIONS"]}}}
         calls = []
@@ -252,9 +256,21 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
             return {"id": "diff-new", "files": [{"filename": "later.js", "patch": "+const later = 'DIFF_ONLY_NEW';"}], "total_insertions": 1, "total_deletions": 0}
         async def calculate(*_, **__): return object()
         async def finalize(_service, _state, _id, report):
-            state["previous_verified_report"] = report
+            committed = await github_diff_service.finalize_verified_audit(_service, _state, _id, report)
+            state["previous_verified_report"] = committed
             state["last_verified_commit_sha"] = remote_head["sha"]
-            return report
+            return committed
+
+        def rpc(name, params):
+            self.assertEqual(name, "finalize_verified_audit")
+            def execute():
+                committed = finalize_rpc(params) if finalize_rpc else params["p_report"]
+                return SimpleNamespace(data=committed)
+            return SimpleNamespace(execute=execute)
+
+        class HTTPException(Exception):
+            def __init__(self, status_code, detail):
+                self.status_code, self.detail = status_code, detail
         async def v2(_files, **kwargs):
             calls.append(kwargs)
             self.run_v2.__globals__["is_non_production_test_path"] = lambda path: path.startswith("tests/")
@@ -267,28 +283,113 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
             return []
         diffs = SimpleNamespace(get_repository_state=get_state, GitHubReader=Reader, validate_sha=lambda sha: sha,
                                 load_analysis_snapshot=snapshot, CumulativeDiff=lambda *x: x, calculate_cumulative_diff=calculate,
-                                save_workspace_diff=save, finalize_verified_audit=finalize, DiffServiceError=RuntimeError)
+                                save_workspace_diff=save, finalize_verified_audit=finalize, mark_diff_failed=no_op,
+                                DiffServiceError=github_diff_service.DiffServiceError)
         namespace = {"AuditRequest": object, "Request": object, "audit_engine_v2": audit_engine_v2,
                      "time": time, "asyncio": asyncio, "PROJECT_AUDIT_SEMAPHORE": asyncio.Semaphore(1),
                      "AUDIT_QUEUE_TIMEOUT_SECONDS": 5, "get_request_supabase_client": lambda _: SimpleNamespace(table=Query),
-                     "_tracking_service_client": lambda: object(), "run_in_audit_thread": run_thread,
+                     "_tracking_service_client": lambda: SimpleNamespace(rpc=rpc), "run_in_audit_thread": run_thread,
                      "_response_rows": lambda response: response.data, "has_structured_finding_impacts": lambda _: True,
                      "github_diffs": diffs, "httpx": SimpleNamespace(AsyncClient=HTTP),
                      "get_request_github_access_token": lambda _: async_value("token"),
                      "is_trackable_github_asset": lambda _: True, "run_repository_audit_v2": v2,
-                     "build_verified_repository_report": lambda report: {"score": report["evaluated_score"], "delta_summary": "done", "engine_version": report["engine_version"], "audit_calibration": report["audit_calibration"]},
+                     "Dict": Dict, "Any": Any, "_tracking_error_response": lambda error: {"code": error.code},
                      "_repository_audit_response": lambda report, **kwargs: {"report": report, **kwargs},
                      "_record_completed_repository_audit_notification": no_op, "persist_folder_audit_snapshots": record_snapshot,
-                     "logger": logging.getLogger("audit-v2-test"), "HTTPException": RuntimeError}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "backend/main.py", "exec"), namespace)
+                     "logger": logging.getLogger("audit-v2-test"), "HTTPException": HTTPException}
+        project = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "build_verified_repository_report")
+        exec(compile(ast.Module(body=[project, node], type_ignores=[]), "backend/main.py", "exec"), namespace)
         run = namespace["_run_repository_verification"]
         payload = SimpleNamespace(folder_id="folder", user_id="owner")
+        return SimpleNamespace(run=lambda: run(payload, object(), "owner"), remote_head=remote_head, state=state,
+                               calls=calls, saves=saves, snapshots=snapshots, namespace=namespace)
+
+    @unittest.skipUnless(os.getenv("PGLITE_MODULE_PATH"), "Set PGLITE_MODULE_PATH to run the disposable PostgreSQL test")
+    async def test_refresh_report_commits_through_database_rpc(self):
+        def execute(params):
+            result = subprocess.run(["node", "backend/test_repository_score_history_migration.mjs", "--refresh-report"],
+                                    input=json.dumps(params["p_report"]), text=True, capture_output=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr[-2500:])
+            return json.loads(result.stdout)
+
+        flow = self.refresh_workflow(execute)
+        with mock.patch.dict(os.environ, AUDIT_ENGINE_V2_ENABLED="true", GEMINI_API_KEY="offline-test",
+                             OPENAI_API_KEY="offline-test"):
+            from backend import main
+            flow.namespace["run_repository_audit_v2"] = main.run_repository_audit_v2
+            self.response_data.update(
+                strengths=[{"file_path": "app.js", "text": "The entrypoint initializes freshSnapshot."}],
+                findings=[{"file_path": "later.js", "text": "The later constant is unused.", "category": "other",
+                           "severityTier": "low", "actionable_fix": "Remove the unused later constant."}])
+            reply = SimpleNamespace(parsed=None, text=json.dumps(self.response_data))
+            generate = mock.AsyncMock(return_value=reply)
+            with mock.patch.object(main, "gemini_client", SimpleNamespace(aio=SimpleNamespace(
+                    models=SimpleNamespace(generate_content=generate)))):
+                refreshed = await flow.run()
+                cached = await flow.run()
+        self.assertEqual(refreshed["report"]["finding_impacts"]["cons"][0]["file_path"], "later.js")
+        self.assertEqual(refreshed["report"]["engine_version"], "repository-audit-v2.2.4")
+        self.assertEqual(cached["report"], refreshed["report"])
+        self.assertTrue(cached["no_changes"])
+        generate.assert_awaited_once()
+
+    async def test_finalization_error_logs_stage_code_and_database_cause(self):
+        def reject(_params):
+            raise RuntimeError("VERIFY_CONFLICT: baseline version changed")
+
+        flow = self.refresh_workflow(reject)
+        with mock.patch.dict(os.environ, AUDIT_ENGINE_V2_ENABLED="true"), self.assertLogs("audit-v2-test", "ERROR") as logs:
+            response = await flow.run()
+        self.assertEqual(response["code"], "VERIFY_CONFLICT")
+        event = json.loads(logs.records[-1].getMessage())
+        self.assertEqual((event["audit_mode"], event["failure_stage"], event["error_code"]),
+                         ("version_refresh", "finalize_verified_audit", "VERIFY_CONFLICT"))
+        self.assertEqual(event["detail"], "Verify conflict.")
+        self.assertEqual(event["cause"], "VERIFY_CONFLICT: baseline version changed")
+        self.assertEqual(flow.state["previous_verified_report"]["engine_version"], "repository-audit-v2.2.3")
+        self.assertIsNone(event["published_score"])
+
+    async def test_lost_finalization_response_replays_same_transaction(self):
+        requests = []
+        def execute(params):
+            requests.append(params)
+            if len(requests) == 1:
+                raise httpx.ReadTimeout("RPC response was lost")
+            return params["p_report"]
+        flow = self.refresh_workflow(execute)
+        with mock.patch.dict(os.environ, AUDIT_ENGINE_V2_ENABLED="true"):
+            result = await flow.run()
+        self.assertEqual(result["report"]["engine_version"], "repository-audit-v2.2.4")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(len(self.prompts), 1)
+
+    async def test_http_error_and_cancellation_preserve_exception_and_log_reason(self):
+        for cancelled in (False, True):
+            flow = self.refresh_workflow()
+            error = (asyncio.CancelledError("request disconnected") if cancelled else
+                     flow.namespace["HTTPException"](503, {"code": "PROVIDER_BUSY", "detail": "try later"}))
+            async def abort(*args, **kwargs):
+                kwargs["set_stage"]("parse_gemini_response")
+                raise error from RuntimeError("upstream reason")
+            flow.namespace["run_repository_audit_v2"] = abort
+            with mock.patch.dict(os.environ, AUDIT_ENGINE_V2_ENABLED="true"), self.assertLogs("audit-v2-test", "ERROR") as logs:
+                with self.assertRaises(type(error)):
+                    await flow.run()
+            event = json.loads(logs.records[-1].getMessage())
+            self.assertEqual(event["failure_stage"], "parse_gemini_response")
+            self.assertEqual(event["error_code"], "AUDIT_CANCELLED" if cancelled else "PROVIDER_BUSY")
+            self.assertEqual(event["cause"], "upstream reason")
+
+    async def test_same_head_old_version_runs_once_then_uses_cache(self):
+        flow = self.refresh_workflow()
+        calls, saves, snapshots = flow.calls, flow.saves, flow.snapshots
         with mock.patch.dict("os.environ", {"AUDIT_ENGINE_V2_ENABLED": "true"}):
             with self.assertLogs("audit-v2-test", level="INFO") as records:
-                first = await run(payload, object(), "owner")
-                second = await run(payload, object(), "owner")
-                remote_head["sha"] = "b" * 40
-                third = await run(payload, object(), "owner")
+                first = await flow.run()
+                second = await flow.run()
+                flow.remote_head["sha"] = "b" * 40
+                third = await flow.run()
         self.assertEqual(len(calls), 2)
         self.assertEqual([save["audit_kind"] for save in saves], ["baseline", "incremental"])
         self.assertEqual(len(snapshots), 2)

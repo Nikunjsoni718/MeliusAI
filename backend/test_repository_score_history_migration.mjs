@@ -55,7 +55,7 @@ try {
 
   await db.query('insert into workspace_repository_states(id,workspace_id,user_id,repository,branch,last_verified_commit_sha) values($1,$2,$3,$4,$5,$6)', [state, folder, uid, 'owner/repo', 'main', base]);
   await db.query('insert into workspace_diffs(id,repository_state_id,baseline_version,base_sha,head_sha,audit_kind,total_insertions,total_deletions,files) values($1,$2,0,$3,$4,$5,1,0,$6)', [diff, state, base, head, 'incremental', [{ path: 'a.ts' }]]);
-  const report = { score: 88, pros: [], cons: [], recommendations: [], finding_impacts: {}, executive_summary: 'updated', delta_summary: 'done' };
+  const report = { score: 88, pros: [], cons: [], recommendations: [], finding_impacts: {}, executive_summary: 'updated', delta_summary: 'done', engine_version: 'repository-audit-v2.2.3' };
   await db.exec('create trigger reject_history before insert on repository_score_history for each row execute function public.reject_history()');
   await assert.rejects(() => db.query('select public.finalize_verified_audit($1,$2,0,$3)', [diff, uid, report]), /HISTORY_FAILED/);
   assert.equal((await db.query('select evaluation_score from project_folders where id=$1', [folder])).rows[0].evaluation_score, 85, 'tracked audit rolls back with its history');
@@ -69,14 +69,25 @@ try {
   await db.query("insert into workspace_diffs(id,repository_state_id,baseline_version,base_sha,head_sha,audit_kind,total_insertions,total_deletions,files) values($1,$2,1,$3,$4,'incremental',0,0,'[]')", [emptyDiff, state, head, 'c'.repeat(40)]);
   await db.query('select public.finalize_verified_audit($1,$2,1,$3)', [emptyDiff, uid, report]);
   assert.equal((await db.query('select count(*)::int as n from repository_score_history where event_key=$1', [`diff:${emptyDiff}`])).rows[0].n, 0, 'empty incremental changes do not create audit points');
-  const refresh = '00000000-0000-0000-0000-000000000012';
-  await db.query("insert into workspace_diffs(id,repository_state_id,baseline_version,base_sha,head_sha,audit_kind,total_insertions,total_deletions,files) values($1,$2,2,$3,$3,'baseline',0,0,'[]')", [refresh, state, 'c'.repeat(40)]);
-  const v2Report = { ...report, score: 75, engine_version: 'repository-audit-v2' };
-  await db.query('select public.finalize_verified_audit($1,$2,2,$3)', [refresh, uid, v2Report]);
+  const sameHead = 'c'.repeat(40);
+  const saved = await db.query("select public.save_workspace_diff($1,$2,2,$3,$3,$4,'baseline') as diff",
+    [state, uid, sameHead, { files: [], total_insertions: 0, total_deletions: 0 }]);
+  const refresh = saved.rows[0].diff.id;
+  const useInput = process.argv.includes('--refresh-report');
+  let v2Report = { ...report, score: 75, engine_version: 'repository-audit-v2.2.4' };
+  if (useInput) {
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    v2Report = JSON.parse(input);
+  }
+  const finalized = await db.query('select public.finalize_verified_audit($1,$2,2,$3) as report', [refresh, uid, v2Report]);
   await db.query('select public.finalize_verified_audit($1,$2,2,$3)', [refresh, uid, v2Report]);
   assert.equal((await db.query('select count(*)::int as n from repository_score_history where event_key=$1', [`diff:${refresh}`])).rows[0].n, 1, 'same-head engine refresh records one event');
-  assert.equal((await db.query('select previous_verified_report from workspace_repository_states where id=$1', [state])).rows[0].previous_verified_report.engine_version, 'repository-audit-v2');
+  const persisted = (await db.query('select previous_verified_report, last_verified_commit_sha from workspace_repository_states where id=$1', [state])).rows[0];
+  assert.deepEqual(persisted.previous_verified_report, v2Report);
+  assert.equal(persisted.previous_verified_report.engine_version, 'repository-audit-v2.2.4');
+  assert.equal(persisted.last_verified_commit_sha, sameHead);
   await db.exec(`set role authenticated; set request.jwt.claim.sub = '${stranger}';`);
   assert.equal((await db.query('select count(*)::int as n from repository_score_history')).rows[0].n, 0, 'RLS hides other users history');
-  console.log('Repository score history migration checks passed');
+  console.log(useInput ? JSON.stringify(finalized.rows[0].report) : 'Repository score history migration checks passed');
 } finally { await db.close(); }

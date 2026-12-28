@@ -478,10 +478,25 @@ async def save_workspace_diff(client, state, head_sha: str, delta: CumulativeDif
 
 
 async def finalize_verified_audit(client, state, diff_id: str, report: dict) -> dict:
-    return await _db(lambda: client.rpc("finalize_verified_audit", {
-        "p_diff_id": diff_id, "p_user_id": state["user_id"], "p_expected_version": state["baseline_version"],
-        "p_report": report,
-    }).execute())
+    def finalize():
+        return client.rpc("finalize_verified_audit", {
+            "p_diff_id": diff_id, "p_user_id": state["user_id"], "p_expected_version": state["baseline_version"],
+            "p_report": report,
+        }).execute()
+
+    try:
+        return await _db(finalize)
+    except DiffServiceError as error:
+        if not isinstance(error.__cause__, httpx.TransportError):
+            raise
+    # The transaction may have committed before the RPC response was lost.
+    # Replaying the same diff ID and version returns its stored report atomically.
+    try:
+        return await _db(finalize)
+    except DiffServiceError as error:
+        if isinstance(error.__cause__, httpx.TransportError):
+            raise DiffServiceError(error.code, "Could not confirm the verification transaction after retry.", error.status) from error.__cause__
+        raise
 
 
 async def mark_diff_failed(client, diff_id: str, user_id: str, code: str) -> None:

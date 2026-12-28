@@ -1,6 +1,8 @@
 """Offline repository fixtures exercising static evidence and score caps."""
 import unittest
-from backend.audit_engine_v2 import finalize_report
+import json
+import logging
+from backend.audit_engine_v2 import _safe_text, guard_model_prompt, finalize_report
 from backend.audit_static_analyzer import analyze_repository
 
 RUBRIC = {key: 100 for key in ("security", "correctness", "architecture", "readiness")}
@@ -13,6 +15,34 @@ def grade(files, strengths=None):
 
 
 class AuditV2Fixtures(unittest.TestCase):
+    def test_prompt_guard_preserves_javascript_without_warning(self):
+        log = logging.getLogger("guard-js")
+        code = '\n'.join(('return rows[0];', 'app.use(express.json({}));',
+                          'const levels = ["info", "warn"];', 'res.json({"ok": true});',
+                          'const marker = "[structured data omitted]";'))
+        large_literal = json.dumps({"value": "a" * 210, "enabled": True})
+        code += f"\nres.json({large_literal});\nres.json(\n{large_literal}\n);"
+        with self.assertNoLogs(log, level="WARNING"):
+            self.assertEqual(_safe_text(code, None), code)
+            self.assertEqual(guard_model_prompt(code, log), code)
+            self.assertEqual(guard_model_prompt("a\x00b", log), "ab")
+
+    def test_guard_strips_only_payloads_from_source_and_diff(self):
+        log = logging.getLogger("guard-payloads")
+        data = json.dumps([{"name": "PAYLOAD_ONLY", "value": "z" * 230}], indent=2)
+        for source in (data, '```json\n{"name":"PAYLOAD_ONLY"}\n```',
+                       'SOURCE data.json:\nPAYLOAD_ONLY', 'SOURCE yarn.lock:\nPAYLOAD_ONLY',
+                       'Changed file: src/app.js\n@@ -1,0 +1,6 @@\n' + '\n'.join('+' + line for line in data.splitlines())):
+            with self.subTest(source=source[:30]), self.assertLogs(log, level="WARNING") as captured:
+                filtered = guard_model_prompt(source + "\nSOURCE server.js:\nreturn rows[0];", log)
+                self.assertNotIn("PAYLOAD_ONLY", filtered)
+                self.assertIn("return rows[0];", filtered)
+                self.assertEqual(len(captured.records), 1)
+        self.assertNotIn("PAYLOAD_ONLY", _safe_text(data))
+        with self.assertLogs(log, level="WARNING"):
+            self.assertEqual(guard_model_prompt("const apiKey = 'example-secret';", log),
+                             "const apiKey = '[redacted]';")
+
     def test_entrypoint_strengths_survive_and_orphan_does_not(self):
         files = {"package.json": '{"main":"src/bootstrap.js"}',
                  "server.js": "const app = 1;", "src/bootstrap.js": "const boot = 1;", "orphan.js": "const orphan = 1;",
