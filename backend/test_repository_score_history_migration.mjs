@@ -24,7 +24,7 @@ try {
     grant usage on schema auth, public to anon, authenticated, service_role;
     create table public.profiles(id uuid primary key);
     create table public.project_folders(id uuid primary key, user_id uuid references profiles(id), score integer, evaluation_score integer,
-      score_delta integer, delta_summary text, executive_summary text, audit_summary text, pros text[], cons text[], recommendations text[], audit_findings jsonb, has_been_audited boolean);
+      score_delta integer, delta_summary text, executive_summary text, audit_summary jsonb, pros text[], cons text[], recommendations text[], audit_findings jsonb, has_been_audited boolean);
     insert into profiles values ('${uid}'), ('${stranger}');
     insert into project_folders(id,user_id,score,evaluation_score,has_been_audited) values ('${folder}','${uid}',70,70,true);
   `);
@@ -55,7 +55,15 @@ try {
 
   await db.query('insert into workspace_repository_states(id,workspace_id,user_id,repository,branch,last_verified_commit_sha) values($1,$2,$3,$4,$5,$6)', [state, folder, uid, 'owner/repo', 'main', base]);
   await db.query('insert into workspace_diffs(id,repository_state_id,baseline_version,base_sha,head_sha,audit_kind,total_insertions,total_deletions,files) values($1,$2,0,$3,$4,$5,1,0,$6)', [diff, state, base, head, 'incremental', [{ path: 'a.ts' }]]);
-  const report = { score: 88, pros: [], cons: [], recommendations: [], finding_impacts: {}, executive_summary: 'updated', delta_summary: 'done', engine_version: 'repository-audit-v2.2.3' };
+  const report = { score: 88, pros: [], cons: [], recommendations: [], finding_impacts: {}, executive_summary: 'Updated "auth" path.\nIt\'s ready.', delta_summary: 'done', engine_version: 'repository-audit-v2.2.3' };
+  const readSummaries = async () => (await db.query(
+    'select executive_summary, audit_summary, jsonb_typeof(audit_summary) as kind from project_folders where id=$1', [folder])).rows[0];
+  // The original finalizer extracted text with ->> even when the live column was JSONB.
+  await assert.rejects(() => db.query('select public.finalize_verified_audit($1,$2,0,$3)', [diff, uid, report]),
+    (error) => error.code === '42804' && error.message.includes('audit_summary'));
+  const repair = await readFile(new URL('../supabase/migrations/202612240001_finalize_verified_audit_summary.sql', import.meta.url), 'utf8');
+  await db.exec(repair);
+  await db.exec(repair);
   await db.exec('create trigger reject_history before insert on repository_score_history for each row execute function public.reject_history()');
   await assert.rejects(() => db.query('select public.finalize_verified_audit($1,$2,0,$3)', [diff, uid, report]), /HISTORY_FAILED/);
   assert.equal((await db.query('select evaluation_score from project_folders where id=$1', [folder])).rows[0].evaluation_score, 85, 'tracked audit rolls back with its history');
@@ -65,14 +73,25 @@ try {
   await db.query('select public.finalize_verified_audit($1,$2,0,$3)', [diff, uid, report]);
   assert.equal((await db.query("select count(*)::int as n from repository_score_history where event_key=$1", [`diff:${diff}`])).rows[0].n, 1, 'diff retries produce one event');
   assert.equal((await db.query('select score from project_folders where id=$1', [folder])).rows[0].score, 88);
+  assert.deepEqual(await readSummaries(), {
+    executive_summary: report.executive_summary, audit_summary: report.executive_summary, kind: 'string',
+  }, 'ordinary summary text persists without extra quoting');
   const emptyDiff = '00000000-0000-0000-0000-000000000011';
   await db.query("insert into workspace_diffs(id,repository_state_id,baseline_version,base_sha,head_sha,audit_kind,total_insertions,total_deletions,files) values($1,$2,1,$3,$4,'incremental',0,0,'[]')", [emptyDiff, state, head, 'c'.repeat(40)]);
-  await db.query('select public.finalize_verified_audit($1,$2,1,$3)', [emptyDiff, uid, report]);
+  const structured = { overview: 'Reviewed', evidence: [{ file: 'server.js', verified: true }] };
+  await db.query('select public.finalize_verified_audit($1,$2,1,$3)', [emptyDiff, uid, { ...report, audit_summary: structured }]);
+  assert.deepEqual(await readSummaries(), {
+    executive_summary: report.executive_summary, audit_summary: structured, kind: 'object',
+  }, 'explicit structured summaries retain their JSON shape');
   assert.equal((await db.query('select count(*)::int as n from repository_score_history where event_key=$1', [`diff:${emptyDiff}`])).rows[0].n, 0, 'empty incremental changes do not create audit points');
   const sameHead = 'c'.repeat(40);
   const saved = await db.query("select public.save_workspace_diff($1,$2,2,$3,$3,$4,'baseline') as diff",
     [state, uid, sameHead, { files: [], total_insertions: 0, total_deletions: 0 }]);
   const refresh = saved.rows[0].diff.id;
+  await db.query("select public.mark_workspace_diff_failed($1,$2,'DIFF_PERSISTENCE_FAILED')", [refresh, uid]);
+  const retry = await db.query("select public.save_workspace_diff($1,$2,2,$3,$3,$4,'baseline') as diff",
+    [state, uid, sameHead, { files: [], total_insertions: 0, total_deletions: 0 }]);
+  assert.equal(retry.rows[0].diff.id, refresh, 'a failed refresh reuses its diff');
   const useInput = process.argv.includes('--refresh-report');
   let v2Report = { ...report, score: 75, engine_version: 'repository-audit-v2.2.4' };
   if (useInput) {
@@ -87,6 +106,10 @@ try {
   assert.deepEqual(persisted.previous_verified_report, v2Report);
   assert.equal(persisted.previous_verified_report.engine_version, 'repository-audit-v2.2.4');
   assert.equal(persisted.last_verified_commit_sha, sameHead);
+  assert.deepEqual(await readSummaries(), {
+    executive_summary: v2Report.executive_summary, audit_summary: v2Report.executive_summary, kind: 'string',
+  }, 'the production refresh payload falls back to the executive summary');
+  assert.equal((await db.query('select status from workspace_diffs where id=$1', [refresh])).rows[0].status, 'verified');
   await db.exec(`set role authenticated; set request.jwt.claim.sub = '${stranger}';`);
   assert.equal((await db.query('select count(*)::int as n from repository_score_history')).rows[0].n, 0, 'RLS hides other users history');
   console.log(useInput ? JSON.stringify(finalized.rows[0].report) : 'Repository score history migration checks passed');
