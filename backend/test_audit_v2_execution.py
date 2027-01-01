@@ -181,6 +181,44 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
         self.assertNotIn("LOCKFILE_SECRET", self.prompts[0])
         self.assertIn("+let x=1", self.prompts[0])
 
+    async def test_incremental_preserves_untouched_receipts_and_retires_patched_issue(self):
+        handler = "middleware/errorHandler.js"
+        routes = "routes/userRoutes.js"
+        files = {handler: "exports.handle = err => console.error(err); // UNCHANGED_SOURCE",
+                 routes: "router.get('/users', requireAuth, listUsers);",
+                 "server.js": "const express = require('express'); const app = express(); app.use(require('./routes/userRoutes')); app.listen(3000);"}
+        prior = {"finding_impacts": {
+            "cons": [
+                {"findingId": "F1", "file_path": r".\middleware\errorHandler.js", "severityTier": "high",
+                 "text": "handle bypasses the structured logger.", "rule": "logging_bypassed", "symbol": "handle"},
+                {"findingId": "F2", "file": routes, "severityTier": "critical", "text": "Unprotected user list."}],
+            "recommendations": [
+                {"findingId": "F2", "text": "Protect listUsers with requireAuth."},
+                {"findingId": "F1", "text": "Use logger.error in handle."}],
+            "pros": [{"file": "server.js", "text": "The server creates one Express application."}]}}
+        delta = {"files": [{"filename": "./" + routes, "status": "modified",
+                            "patch": "@@ -1 +1 @@\n-router.get('/users', listUsers);\n+" + files[routes]}]}
+        # The judge omits both old findings and the verified strength.
+        result = await self.run_v2(files, paths=list(files), coverage_gaps=[], delta=delta, previous=prior)
+        prompt = self.prompts[-1]
+        self.assertIn("file_path=middleware/errorHandler.js", prompt)
+        self.assertIn("file_path=routes/userRoutes.js", prompt)
+        self.assertIn("Previous recommendation (file_path=middleware/errorHandler.js): Use logger.error in handle.", prompt)
+        self.assertIn("Previous strength (file_path=server.js)", prompt)
+        self.assertNotIn("UNCHANGED_SOURCE", prompt)
+        self.assertIn("only when the patch genuinely resolves", prompt)
+        report = result["folder_audit"]
+        impacts = report["finding_impacts"]
+        self.assertEqual([f["file_path"] for f in impacts["cons"]], [handler])
+        self.assertEqual(impacts["cons"][0]["severityTier"], "high")
+        self.assertEqual(impacts["cons"][0]["rule"], "logging_bypassed")
+        self.assertEqual(impacts["recommendations"][0]["findingId"], impacts["cons"][0]["findingId"])
+        self.assertEqual(report["recommendations"], ["Use logger.error in handle."])
+        self.assertEqual(impacts["pros"][0]["file_path"], "server.js")
+        self.assertLessEqual(result["folder_score"], 82)
+        self.assertNotIn("No verified findings", report["executive_summary"])
+        self.assertEqual(prior["finding_impacts"]["cons"][0]["findingId"], "F1")
+
     async def test_positive_static_evidence_unlocks_score_despite_model_flag(self):
         files = {"server.js": "const express = require('express'); const app = express(); const routes = require('./routes'); app.use(routes); app.listen(3000);",
                  "routes.js": "const express = require('express'); const router = express.Router(); const auth = require('./auth'); router.get('/health', auth.guard); module.exports = router;",
@@ -223,7 +261,7 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
         head = "a" * 40
         remote_head = {"sha": head}
         state = {"repository": "owner/repo", "user_id": "owner", "baseline_version": 2, "branch": "main", "last_verified_commit_sha": head,
-                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.3", "executive_summary": "STALE_SUMMARY",
+                 "previous_verified_report": {"score": 80, "engine_version": "repository-audit-v2.2.4", "executive_summary": "STALE_SUMMARY",
                      "finding_impacts": {"pros": ["STALE_PROS"], "cons": ["STALE_CONS"], "recommendations": ["STALE_RECOMMENDATIONS"]}}}
         calls = []
         saves, snapshots = [], []
@@ -327,11 +365,23 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
                     models=SimpleNamespace(generate_content=generate)))):
                 refreshed = await flow.run()
                 cached = await flow.run()
+                generate.assert_awaited_once()
+                # Round-trip the stored receipts through the production normalizer on a later commit.
+                self.response_data.update(findings=[], strengths=[])
+                files = {"app.js": "const freshSnapshot = true;", "later.js": "const later = 1;", "other.js": "const ok = 1;"}
+                reply.text = json.dumps(self.response_data)
+                result = await main.run_repository_audit_v2(files, paths=list(files), coverage_gaps=[],
+                    delta={"files": [{"filename": "other.js", "patch": "+const ok = 1;"}]}, previous=cached["report"])
+            saved = main.build_verified_repository_report(result["folder_audit"])["finding_impacts"]
+            self.assertEqual([receipt["file_path"] for receipt in saved["pros"]], ["app.js"])
+            self.assertEqual([receipt["file_path"] for receipt in saved["cons"]], ["later.js"])
+            self.assertEqual(saved["recommendations"][0]["findingId"], saved["cons"][0]["findingId"])
+            self.assertEqual(saved["recommendations"][0]["text"], "Remove the unused later constant.")
         self.assertEqual(refreshed["report"]["finding_impacts"]["cons"][0]["file_path"], "later.js")
-        self.assertEqual(refreshed["report"]["engine_version"], "repository-audit-v2.2.4")
+        self.assertEqual(refreshed["report"]["engine_version"], "repository-audit-v2.2.5")
         self.assertEqual(cached["report"], refreshed["report"])
         self.assertTrue(cached["no_changes"])
-        generate.assert_awaited_once()
+        self.assertEqual(generate.await_count, 2)
 
     async def test_finalization_error_logs_stage_code_and_database_cause(self):
         def reject(_params):
@@ -346,7 +396,7 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
                          ("version_refresh", "finalize_verified_audit", "VERIFY_CONFLICT"))
         self.assertEqual(event["detail"], "Verify conflict.")
         self.assertEqual(event["cause"], "VERIFY_CONFLICT: baseline version changed")
-        self.assertEqual(flow.state["previous_verified_report"]["engine_version"], "repository-audit-v2.2.3")
+        self.assertEqual(flow.state["previous_verified_report"]["engine_version"], "repository-audit-v2.2.4")
         self.assertIsNone(event["published_score"])
 
     async def test_lost_finalization_response_replays_same_transaction(self):
@@ -359,7 +409,7 @@ db.query('INSERT INTO sessions (session_token) VALUES (?)', [tokenHash]);"""
         flow = self.refresh_workflow(execute)
         with mock.patch.dict(os.environ, AUDIT_ENGINE_V2_ENABLED="true"):
             result = await flow.run()
-        self.assertEqual(result["report"]["engine_version"], "repository-audit-v2.2.4")
+        self.assertEqual(result["report"]["engine_version"], "repository-audit-v2.2.5")
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[0], requests[1])
         self.assertEqual(len(self.prompts), 1)

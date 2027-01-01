@@ -93,7 +93,7 @@ try {
     [state, uid, sameHead, { files: [], total_insertions: 0, total_deletions: 0 }]);
   assert.equal(retry.rows[0].diff.id, refresh, 'a failed refresh reuses its diff');
   const useInput = process.argv.includes('--refresh-report');
-  let v2Report = { ...report, score: 75, engine_version: 'repository-audit-v2.2.4' };
+  let v2Report = { ...report, score: 75, engine_version: 'repository-audit-v2.2.5' };
   if (useInput) {
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
@@ -104,7 +104,7 @@ try {
   assert.equal((await db.query('select count(*)::int as n from repository_score_history where event_key=$1', [`diff:${refresh}`])).rows[0].n, 1, 'same-head engine refresh records one event');
   const persisted = (await db.query('select previous_verified_report, last_verified_commit_sha from workspace_repository_states where id=$1', [state])).rows[0];
   assert.deepEqual(persisted.previous_verified_report, v2Report);
-  assert.equal(persisted.previous_verified_report.engine_version, 'repository-audit-v2.2.4');
+  assert.equal(persisted.previous_verified_report.engine_version, 'repository-audit-v2.2.5');
   assert.equal(persisted.last_verified_commit_sha, sameHead);
   assert.deepEqual(await readSummaries(), {
     executive_summary: v2Report.executive_summary, audit_summary: v2Report.executive_summary, kind: 'string',

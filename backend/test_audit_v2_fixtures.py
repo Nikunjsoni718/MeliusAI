@@ -15,6 +15,56 @@ def grade(files, strengths=None):
 
 
 class AuditV2Fixtures(unittest.TestCase):
+    def test_prior_receipts_require_unchanged_existing_paths_and_incremental_mode(self):
+        paths = {"auth.js", "edited.js", "new.js", "test.js", "package.json"}
+        prior = {"finding_impacts": {"cons": [], "pros": [], "recommendations": []}}
+        for path in [*paths, "gone.js", "old.js", "unavailable.js"]:
+            receipt = {"file_path": path, "text": f"Evidence in {path}"}
+            prior["finding_impacts"]["cons"].append(receipt)
+            prior["finding_impacts"]["pros"].append(receipt)
+        delta = {"files": [{"filename": "gone.js", "status": "removed"},
+                           {"filename": "edited.js", "status": "modified"},
+                           {"filename": "new.js", "status": "renamed", "previous_filename": "old.js"}]}
+        model = {"rubric": RUBRIC, "findings": [], "strengths": []}
+        result = finalize_report(model, {}, paths, previous=prior, delta=delta,
+                                 exclude_finding=lambda item: item["file_path"] == "test.js")
+        self.assertEqual([item["file_path"] for item in result["findings"]], ["auth.js"])
+        self.assertEqual({s["file_path"] for s in result["strengths"]}, {"auth.js", "test.js"})
+        fresh = finalize_report(model, {}, paths, previous=prior)
+        self.assertEqual(fresh["findings"], [])
+        self.assertEqual(fresh["strengths"], [])
+
+    def test_incremental_deduplication_preserves_severity_and_calibrates_once(self):
+        prior = {"finding_impacts": {"all_cons": [
+            {"file_path": "./auth.js", "text": "Session tokens are stored raw.", "severityTier": "critical",
+             "category": "security", "rule": "plaintext_token_storage"},
+            {"file_path": "service.js", "text": "Unchecked response.", "severityTier": "critical",
+             "category": "runtime", "rule": "unchecked_response"}]}}
+        static = {"signals": [{"file_path": "auth.js", "rule": "plaintext_token_storage",
+                              "severityTier": "critical", "confidence": "confirmed", "category": "security",
+                              "text": "Raw token persisted."}]}
+        model = {"rubric": RUBRIC, "strengths": [], "findings": [
+            {"text": " unchecked   response. ", "file_path": "service.js", "severityTier": "low"},
+            {"text": "Not part of the head", "file_path": "missing.js", "severityTier": "critical"}]}
+        result = finalize_report(model, static, {"auth.js", "service.js", "other.js"},
+                                 previous=prior, delta={"files": [{"filename": "other.js"}]})
+        self.assertEqual(len(result["findings"]), 2)
+        self.assertEqual(result["calibration"]["critical_count"], 2)
+        self.assertEqual(result["calibration"]["score"], 49)
+        self.assertEqual(result["calibration"]["dropped_findings_count"], 1)
+
+    def test_incremental_preserves_five_strengths_unless_new_evidence_contradicts_one(self):
+        strengths = [{"text": f"Verified strength {i}", "file_path": f"lib/{i}.js"} for i in range(5)]
+        previous = {"finding_impacts": {"pros": strengths}}
+        paths = {s["file_path"] for s in strengths} | {"server.js"}
+        delta = {"files": [{"filename": "server.js", "status": "modified"}]}
+        model = {"rubric": RUBRIC, "strengths": [{"file_path": "server.js", "text": "New receipt"}]}
+        result = finalize_report(model, {}, paths, previous=previous, delta=delta)
+        self.assertEqual(result["strengths"], strengths)
+        model["findings"] = [{"file_path": "server.js", "text": "The server bypasses lib/0.js.", "severityTier": "high"}]
+        result = finalize_report(model, {}, paths, previous=previous, delta=delta)
+        self.assertEqual(result["strengths"], strengths[1:])
+
     def test_prompt_guard_preserves_javascript_without_warning(self):
         log = logging.getLogger("guard-js")
         code = '\n'.join(('return rows[0];', 'app.use(express.json({}));',

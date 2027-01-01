@@ -6524,7 +6524,7 @@ def normalize_audit_strengths(value: Any, *, allow_legacy: bool = False) -> List
         raise ValueError("Audit findings must be a list.")
 
     findings: List[Dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for item in value:
         candidate = {"text": item} if allow_legacy and isinstance(item, str) else _audit_finding_dict(item)
         text = str(candidate.get("text") or "").strip()
@@ -6532,9 +6532,10 @@ def normalize_audit_strengths(value: Any, *, allow_legacy: bool = False) -> List
             raise ValueError("Each highlight requires text.")
         if ("impactScore" in candidate or "impact_score" in candidate) and not allow_legacy:
             raise ValueError("Highlights must not include impactScore.")
-        if text in seen:
+        identity = (str(candidate.get("file_path") or ""), _audit_text_identity(text))
+        if identity in seen:
             continue
-        seen.add(text)
+        seen.add(identity)
         strength = {"text": text}
         if candidate.get("file_path"):
             strength["file_path"] = candidate["file_path"]
@@ -6568,7 +6569,7 @@ def _normalize_audit_findings_with_aliases(
         raise ValueError("Engineering findings must be a list.")
 
     findings: List[Dict[str, Any]] = []
-    canonical_id_by_text: Dict[str, str] = {}
+    canonical_id_by_receipt: Dict[tuple[str, str], str] = {}
     text_by_id: Dict[str, str] = {}
     finding_id_aliases: Dict[str, str] = {}
     for index, item in enumerate(value, start=1):
@@ -6600,13 +6601,14 @@ def _normalize_audit_findings_with_aliases(
                 raise ValueError("Engineering findings cannot reuse an ID for different root causes.")
             continue
 
-        canonical_id = canonical_id_by_text.get(text_identity)
+        receipt = (str(candidate.get("file_path") or candidate.get("filePath") or ""), text_identity)
+        canonical_id = canonical_id_by_receipt.get(receipt)
         if canonical_id is not None:
             finding_id_aliases[finding_id] = canonical_id
             text_by_id[finding_id] = text_identity
             continue
 
-        canonical_id_by_text[text_identity] = finding_id
+        canonical_id_by_receipt[receipt] = finding_id
         text_by_id[finding_id] = text_identity
         finding_id_aliases[finding_id] = finding_id
         normalized_finding = {
@@ -6627,6 +6629,9 @@ def _normalize_audit_findings_with_aliases(
             ("rootCause", "root_cause"),
             ("file_path", "file_path"),
             ("filePath", "file_path"),
+            ("rule", "rule"),
+            ("symbol", "symbol"),
+            ("category", "category"),
         ):
             source_value = str(candidate.get(source_key) or "").strip()
             if source_value and target_key not in normalized_finding:
@@ -6653,7 +6658,7 @@ def normalize_audit_directives(
         raise ValueError("Engineering directives must be a list.")
 
     findings: List[Dict[str, Any]] = []
-    seen_texts: set[str] = set()
+    seen_directives: set[tuple[str, str]] = set()
     seen_finding_ids: set[str] = set()
     for item in value:
         candidate = {"text": item} if allow_legacy and isinstance(item, str) else _audit_finding_dict(item)
@@ -6677,11 +6682,14 @@ def normalize_audit_directives(
             raise ValueError("Each engineering directive must reference a current finding.")
         if finding_id in seen_finding_ids:
             continue
-        if text in seen_texts:
+        path = str(candidate.get("file_path") or "").strip()
+        if (path, text) in seen_directives:
             continue
-        seen_texts.add(text)
+        seen_directives.add((path, text))
         seen_finding_ids.add(finding_id)
         normalized_directive = {"text": text, "findingId": finding_id}
+        if path:
+            normalized_directive["file_path"] = path
         if directive_id:
             normalized_directive["directiveId"] = directive_id
         if impact_area is not None:
@@ -7056,6 +7064,7 @@ async def run_repository_audit_v2(
         set_stage("validate_audit_receipts")
     data = response.model_dump()
     final = audit_engine_v2.finalize_report(data, static, set(allowed_receipt_paths),
+        previous=previous, delta=delta,
         exclude_finding=finding_references_non_production_test)
     findings = []
     directives = []
@@ -7066,9 +7075,10 @@ async def run_repository_audit_v2(
             continue
         finding_id = f"v2-{index}"
         findings.append({"findingId": finding_id, "text": text, "file_path": path, "location": path,
+            **{key: finding[key] for key in ("rule", "symbol", "category") if finding.get(key)},
             "severityTier": finding.get("severityTier", "medium"), "isCatastrophic": False})
         fix = str(finding.get("actionable_fix") or audit_engine_v2.static_remediation(finding)).strip()
-        directives.append({"findingId": finding_id, "text": fix})
+        directives.append({"findingId": finding_id, "text": fix, "file_path": path})
     views = build_audit_report_views(final["strengths"], findings, directives, allow_legacy=True)
     score = final["calibration"]["score"]
     summary = str(data.get("executive_summary") or "Repository audit completed.")
